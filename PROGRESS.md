@@ -11,6 +11,7 @@ Focus: **chip packaging and small boards.** Each milestone is a git commit.
 - [x] Numba multi-threaded solver, resource selector
 - [x] App: save/open with results, 3D viewer, 2D designer, heat maps
 - [x] Code review of the last GUI milestone (earlier code not reviewed)
+- [x] KiCad board import (reader from fem-pcb-sim, MIT)
 - [ ] Airflow (CFD) solver, checked against benchmarks  ← **in progress, see below**
 - [ ] 3D modeller inside the app
 - [ ] 3D navigation and airflow streamlines
@@ -48,6 +49,18 @@ pattern, part tree, assign material and power, then simulate.
 
 Preset views, orthographic toggle, zoom to fit, click to select a part,
 streamlines.
+
+## Borrowing from other projects
+
+User rule: extend the tool, do not change its structure or objective. Third-party
+code goes in `src/thermalsim/thirdparty/` with its licence.
+
+Possible next steps for KiCad boards: thermal vias (through-plane conductivity),
+local copper maps in place of one average per layer, per-part heights.
+
+Checked 2026-12-13 and not copied: PACT and thermca (GPL-3.0); ARTSim and
+PCB-Thermal-Simulator-v2 (no licence file). lh-pcb-thermal-sim (Apache-2.0)
+labels its trace formula IPC-2152, but the constants look like IPC-2221.
 
 ## Working notes
 

@@ -1024,6 +1024,7 @@ class App(tk.Tk):
         row.pack(fill="x")
         self.button(row, "Open 3D model...", self.open_model).pack(side="left")
         self.button(row, "Open board (IDF)...", self.open_idf).pack(side="left", padx=4)
+        self.button(row, "Open board (KiCad)...", self.open_kicad).pack(side="left", padx=(0, 4))
         self.button(row, "Open project (JSON)...", self.open_json).pack(side="left")
         ttk.Label(row, text="Model units").pack(side="left", padx=(16, 2))
         self.units = ttk.Combobox(row, state="readonly", width=6, values=("auto", "mm", "cm", "m", "inch"))
@@ -1115,6 +1116,21 @@ class App(tk.Tk):
         self._fill_objects()
         self.status.set(f"Imported {len(report.imported)} parts, skipped {len(report.skipped)}. "
                         "Set component powers, then Solve model.")
+
+    def open_kicad(self):
+        from thermalsim.kicad import import_kicad
+
+        path = filedialog.askopenfilename(title="Board file", filetypes=[("KiCad board", "*.kicad_pcb")])
+        if not path:
+            return
+        self.project, report = import_kicad(path, ambient_c=float(self.ambient.get()))
+        self.focus_box = None
+        self.bodies = []
+        self._fill_objects()
+        self.status.set(f"Imported {len(report.imported)} parts, skipped {len(report.skipped)}. "
+                        "Set component powers, then Solve model.")
+        if report.notes:
+            messagebox.showinfo("Board import", "\n".join(report.notes))
 
     def open_json(self):
         path = filedialog.askopenfilename(filetypes=[("Project", "*.json")])

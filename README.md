@@ -17,7 +17,7 @@ Python library.
 | 3. Analyse | Temperature map, JEDEC metrics, or transient Zth. |
 | 4. Results | Heat map (cut plane, isotherms, heat-flow arrows, pointer readout) and rotatable 3D. |
 | 2D designer | Draw a cross-section, or take one from a package, and solve it in seconds. |
-| CAD / board import | STEP, IGES, BREP, STL, OBJ, PLY, OFF, glTF, 3MF, or an IDF board. |
+| CAD / board import | STEP, IGES, BREP, STL, OBJ, PLY, OFF, glTF, 3MF, or an IDF or KiCad board. |
 
 **Save** writes a `.tsim` file with the setup and the solved results. **Computer
 resources** (bottom left) sets how many processor threads are used.
@@ -59,6 +59,10 @@ sink.export("sink.step")
 `examples/fan_cooled_box.py` shows the lower-level cabinet API (metres), which
 also has cold plates, Joule heating, fans and parameter sweeps.
 
+The KiCad file reader comes from
+[fem-pcb-sim](https://github.com/Melihakbulut221/fem-pcb-sim) (MIT, licence in
+`src/thermalsim/thirdparty/fempcb`).
+
 ## How far to trust the numbers
 
 The solver computes heat conduction in the solids. Cooling to air comes from
@@ -68,6 +72,8 @@ standard convection and radiation formulas.
 - **Not validated** against measurements, Icepak or published package data. The
   tests check the solver against hand-calculable cases and energy balance.
 - Solder balls, bumps and laminates are replaced by equivalent layers.
+- KiCad boards get one average copper coverage per layer, a rectangular outline,
+  no heat conduction through vias, and 1 mm tall parts.
 - Material values are typical handbook figures, not Ansys Granta data.
 - theta-JC assumes a perfect cold surface.
 - Curved CAD surfaces become stair steps on the grid.

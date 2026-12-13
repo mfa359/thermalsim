@@ -1,6 +1,7 @@
 """Drive the GUI end to end and capture only its own window."""
 import sys
 import time
+from pathlib import Path
 
 from PIL import ImageGrab
 
@@ -99,6 +100,20 @@ def main():
     app.guarded(app.solve_model)
     pump()
     shot("8_import_solved")
+    notes = []
+    gui.messagebox.showinfo = lambda *a: notes.append(a[1])
+    sample = Path(__file__).resolve().parents[1] / "tests" / "data" / "mini_v7.kicad_pcb"
+    gui.filedialog.askopenfilename = lambda **k: str(sample)
+    app.guarded(app.open_kicad)
+    app.body_tree.selection_set("1")
+    app.body_power.set("0.25")
+    app.guarded(app.apply_body)
+    shot("8b_kicad")
+    app.cooling.set("Still air")
+    app.guarded(app.solve_model)
+    pump()
+    print("kicad board solved:", app.project.result.converged, "| notes:", notes)
+    shot("8c_kicad_solved")
     # 2D: build from a package, solve, then save everything and reopen it
     app.library.selection_set("FCBGA")
     pump(0.4)
@@ -107,8 +122,6 @@ def main():
     app.guarded(app.designer.from_package)
     app.guarded(app.designer.solve)
     shot("9_designer")
-    from pathlib import Path
-
     app.path = Path(out) / "work.tsim"
     app.guarded(app.save)
     before = (app.report.get("1.0", "end"), float(app.project.result.temperature[app.project.result.temperature == app.project.result.temperature].max()))
