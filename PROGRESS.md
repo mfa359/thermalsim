@@ -37,6 +37,8 @@ Open:
 
 1. Install Git, and Python 3.12 from python.org (keeps the `py` launcher).
 2. `git clone https://github.com/mfa359/thermalsim.git`, then open that folder.
+   In that folder, before the first commit:
+   `git config user.email 359493785+mfa359@users.noreply.github.com`
 3. `powershell -ExecutionPolicy Bypass -File .\setup.ps1`
 4. Check: `& "$env:LOCALAPPDATA\thermalsim\venv\Scripts\python.exe" -m pytest`
 5. When you stop, commit and `git push`; on the other PC, `git pull` first.
