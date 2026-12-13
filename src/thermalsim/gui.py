@@ -1,11 +1,13 @@
 """ThermalSim desktop app. Run with:  python -m thermalsim.gui
 
-Work left to right: 1 Package, 2 Materials, 3 Analyse, 4 Results.
+Work left to right: 1 Package, 2 Materials, 3 Analyse, 4 Results. The 2D tab
+and CAD / board import are separate routes to a result.
 """
 
 from __future__ import annotations
 
 import csv
+import dataclasses
 import inspect
 import re
 import threading
@@ -19,12 +21,17 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolb
 from matplotlib.figure import Figure
 from matplotlib.patches import Patch, Rectangle
 
-from thermalsim import catalog, compute, jedec, matlib
+from thermalsim import catalog, compute, jedec, matlib, theme
+from thermalsim.designer2d import Designer2D
 from thermalsim.materials import Material
 from thermalsim.packages import MM, Die, power_map_csv
-from thermalsim.plots import plot_slice, save_figure
+from thermalsim.plots import save_figure
 from thermalsim.project import Project
 from thermalsim.projectio import load_project, save_project
+from thermalsim.render import COLOURMAPS, draw_slice
+from thermalsim.session import load_session, save_session
+from thermalsim.model2d import Model2D
+from thermalsim.view3d import Viewer3D
 
 RESOURCES = ("100%", "90%", "75%", "50%", "25%")
 DIE_FIELDS = ("name", "width", "depth", "thickness", "power", "x", "y", "material")
@@ -77,7 +84,9 @@ def _plot_area(parent, toolbar=False):
     figure = Figure(figsize=(6, 4.5), layout="constrained")
     canvas = FigureCanvasTkAgg(figure, master=parent)
     if toolbar:
-        NavigationToolbar2Tk(canvas, parent, pack_toolbar=False).pack(side="bottom", fill="x")
+        bar = NavigationToolbar2Tk(canvas, parent, pack_toolbar=False)
+        theme.darken_toolbar(bar)
+        bar.pack(side="bottom", fill="x")
     canvas.get_tk_widget().pack(fill="both", expand=True)
     return figure, canvas
 
@@ -101,7 +110,7 @@ def draw_package(figure: Figure, package) -> None:
     section.set_title(f"{package.kind}: cross-section (height stretched)", fontsize=10)
     section.set_xlabel("x (mm)")
     section.set_ylabel("z (mm)")
-    plan.add_patch(Rectangle((0, 0), package.width, package.depth, fill=False, edgecolor="#666666"))
+    plan.add_patch(Rectangle((0, 0), package.width, package.depth, fill=False, edgecolor=theme.MUTED))
     for die, names in package.active.items():
         boxes = [s for s in package.solids if s.name in names]
         x0 = min(s.origin[0] for s in boxes) / MM
@@ -109,7 +118,7 @@ def draw_package(figure: Figure, package) -> None:
         x1 = max(s.origin[0] + s.size[0] for s in boxes) / MM
         y1 = max(s.origin[1] + s.size[1] for s in boxes) / MM
         watts = sum(s.power for s in boxes)
-        plan.add_patch(Rectangle((x0, y0), x1 - x0, y1 - y0, fill=False, edgecolor="#191919"))
+        plan.add_patch(Rectangle((x0, y0), x1 - x0, y1 - y0, fill=False, edgecolor=theme.TEXT))
         for s in boxes:
             if ".hot" in s.name and s.power > 0:
                 plan.add_patch(Rectangle((s.origin[0] / MM, s.origin[1] / MM), s.size[0] / MM,
@@ -126,10 +135,16 @@ def draw_package(figure: Figure, package) -> None:
 class App(tk.Tk):
     def __init__(self) -> None:
         super().__init__()
-        self.title("ThermalSim - chip package thermal simulation")
-        self.geometry("1180x780")
+        self.geometry("1400x860")
+        self.minsize(1100, 700)
+        theme.apply(self)
+        self.path: Path | None = None
+        self.dirty = False
+        self.restoring = False
+        self._title()
         self.materials = matlib.library()
         self.package = None
+        self.package_kind_shown = None
         self.dies: list[Die] = []
         self.die_key = None
         self.fields: dict[str, tk.StringVar] = {}
@@ -139,8 +154,18 @@ class App(tk.Tk):
         self.focus_box = None
         self.bodies = []
         self.status = tk.StringVar(value="Step 1: choose a package on the left, then press Build.")
+        bar = ttk.Frame(self, padding=(8, 6, 8, 0))
+        bar.pack(fill="x", side="top")
+        ttk.Label(bar, text="ThermalSim", font=("Segoe UI Semibold", 15), foreground=theme.ACCENT).pack(side="left")
+        ttk.Label(bar, text="chip package and board thermal", foreground=theme.MUTED).pack(side="left", padx=10)
+        for label, key, action in (("Save as...", None, self.save_as), ("Save", "s", self.save),
+                                   ("Open...", "o", self.open_file), ("New", "n", self.new_file)):
+            self.button(bar, label, action).pack(side="right", padx=2)
+            if key:
+                self.bind_all(f"<Control-{key}>", lambda _e, a=action: self.guarded(a))
         self.tabs = ttk.Notebook(self)
-        self.tabs.pack(fill="both", expand=True, padx=6, pady=6)
+        self.tabs.pack(fill="both", expand=True, padx=8, pady=6)
+        self.protocol("WM_DELETE_WINDOW", lambda: self.guarded(self.close))
         footer = ttk.Frame(self)
         footer.pack(fill="x", side="bottom", padx=6, pady=(0, 4), before=self.tabs)
         ttk.Label(footer, text="Computer resources").pack(side="left")
@@ -150,13 +175,15 @@ class App(tk.Tk):
         self.resources.bind("<<ComboboxSelected>>", lambda _e: self.guarded(self.set_resources))
         self.resource_text = ttk.Label(footer, width=34)
         self.resource_text.pack(side="left")
-        ttk.Label(footer, textvariable=self.status, anchor="w", relief="sunken").pack(
+        ttk.Label(footer, textvariable=self.status, anchor="w", style="Status.TLabel").pack(
             side="left", fill="x", expand=True)
         self.set_resources()
         self._package_tab()
         self._materials_tab()
         self._analyse_tab()
         self._results_tab()
+        self.designer = Designer2D(self.tabs, self)
+        self.tabs.add(self.designer, text="2D designer")
         self._import_tab()
         self.library.selection_set("FCBGA")
 
@@ -165,6 +192,149 @@ class App(tk.Tk):
             raise ValueError("Wait for the running simulation before changing resources.")
         count, cases = compute.set_resources(int(self.resources.get().rstrip("%")))
         self.resource_text.configure(text=f"{count} of {compute.TOTAL} threads, {cases} cases at once")
+
+    # -- files ------------------------------------------------------------------
+    def _title(self):
+        name = self.path.name if self.path else "Untitled"
+        self.title(f"{name} - ThermalSim")
+
+    def _discard_ok(self) -> bool:
+        if not self.dirty:
+            return True
+        answer = messagebox.askyesnocancel("ThermalSim", "Save the current work first?")
+        if answer is None:
+            return False
+        if answer:
+            self.save()
+            return not self.dirty
+        return True
+
+    def close(self):
+        if self._discard_ok():
+            self.destroy()
+
+    def session_state(self) -> dict:
+        chosen = self.library.selection()
+        try:
+            design = self.designer.read_settings().to_dict()
+        except ValueError:
+            design = self.designer.model.to_dict()
+        return {
+            "package_key": chosen[0] if chosen else None,
+            "preset": self.preset.get(),
+            "built": self.package is not None,
+            "fields": {name: var.get() for name, var in self.fields.items()},
+            "dies": [dataclasses.asdict(die) for die in self.dies],
+            "materials": [dataclasses.asdict(m) for m in self.materials.values() if m.category == "User"],
+            "analysis": {"ambient": self.ambient.get(), "velocity": self.velocity.get(),
+                         "airspeed": self.airspeed.get(), "cell": self.cell.get(),
+                         "board": self.board_kind.get(), "cooling": self.cooling.get()},
+            "report": self.report.get("1.0", "end-1c"),
+            "metrics": self.metrics,
+            "zth": None if self.zth_data is None else [list(map(float, v)) for v in self.zth_data],
+            "focus_box": None if self.focus_box is None else [list(map(float, p)) for p in self.focus_box],
+            "design2d": design,
+            "design2d_solved": self.designer.result is not None,
+            "tab": self.tabs.index("current"),
+        }
+
+    def save(self):
+        if self.path is None:
+            return self.save_as()
+        project = self.project
+        if project is None and self.bodies:
+            project = self._project_from_bodies()
+        save_session(self.path, self.session_state(), project)
+        self.dirty = False
+        self._title()
+        solved = project is not None and project.result is not None
+        self.status.set(f"Saved {self.path.name}" + (" with solved results" if solved else ""))
+
+    def save_as(self):
+        chosen = filedialog.asksaveasfilename(defaultextension=".tsim",
+                                              filetypes=[("ThermalSim session", "*.tsim")])
+        if chosen:
+            self.path = Path(chosen)
+            self.save()
+
+    def new_file(self):
+        if not self._discard_ok():
+            return
+        self.project, self.bodies, self.metrics, self.zth_data, self.focus_box = None, [], {}, None, None
+        self.materials = matlib.library()
+        self._fill_materials()
+        self.report.delete("1.0", "end")
+        self.result_figure.clear()
+        self.result_canvas.draw()
+        self.body_tree.delete(*self.body_tree.get_children())
+        self.designer.set_model(Model2D(cell=0.1))
+        self.library.selection_set("FCBGA")
+        self._select_package()
+        self.tabs.select(0)
+        self.path, self.dirty = None, False
+        self._title()
+
+    def open_file(self):
+        if not self._discard_ok():
+            return
+        chosen = filedialog.askopenfilename(filetypes=[("ThermalSim session", "*.tsim")])
+        if chosen:
+            self.load(Path(chosen))
+
+    def load(self, path: Path):
+        state, project = load_session(path)
+        self.materials = matlib.library()
+        for item in state["materials"]:
+            item = {k: tuple(v) if isinstance(v, list) else v for k, v in item.items()}
+            self.materials[item["name"]] = Material(**item)
+        self._fill_materials()
+        if state["package_key"] in catalog.CATALOG:
+            self.restoring = True
+            try:
+                self.library.selection_set(state["package_key"])
+                self.update()
+                self.preset["values"] = list(catalog.CATALOG[state["package_key"]].presets)
+                self.preset.set(state["preset"])
+                self._load_parameters()
+                for name, value in state["fields"].items():
+                    if name in self.fields:
+                        self.fields[name].set(value)
+                self.dies = [Die(**{**d, "hotspots": tuple(tuple(h) for h in d["hotspots"])})
+                             for d in state["dies"]]
+                self._refresh_dies()
+                if state["built"]:
+                    self.build_package()
+            finally:
+                self.restoring = False
+        analysis = state["analysis"]
+        for var, key in ((self.ambient, "ambient"), (self.velocity, "velocity"), (self.airspeed, "airspeed"),
+                         (self.cell, "cell")):
+            var.set(analysis[key])
+        self.board_kind.set(analysis["board"])
+        self.cooling.set(analysis["cooling"])
+        self.metrics = state["metrics"]
+        self.zth_data = None if state["zth"] is None else tuple(np.array(v) for v in state["zth"])
+        self.focus_box = None if state["focus_box"] is None else tuple(tuple(p) for p in state["focus_box"])
+        self.project, self.bodies = project, []
+        self.body_tree.delete(*self.body_tree.get_children())
+        if project is not None:
+            self._fill_objects()
+        self.report.delete("1.0", "end")
+        self.report.insert("1.0", state["report"])
+        self.designer.set_model(Model2D.from_dict(state["design2d"]))
+        self.tabs.select(state["tab"])
+        self.update_idletasks()
+        if project is not None and project.result is not None:
+            self._show_slice("y" if self.focus_box else "z")
+            self.show_result_3d()
+        else:
+            self.result_figure.clear()
+            self.result_canvas.draw()
+        if state["design2d_solved"]:
+            self.designer.solve()
+        self.path, self.dirty = path, False
+        self._title()
+        self.status.set(f"Opened {path.name}")
 
     # -- shared -----------------------------------------------------------------
     def guarded(self, action):
@@ -242,7 +412,7 @@ class App(tk.Tk):
 
         holder = ttk.LabelFrame(middle, text="Dimensions and materials")
         holder.pack(fill="both", expand=True, pady=4)
-        canvas = tk.Canvas(holder, width=330, highlightthickness=0)
+        canvas = tk.Canvas(holder, width=330, highlightthickness=0, bg=theme.BG)
         bar = ttk.Scrollbar(holder, orient="vertical", command=canvas.yview)
         self.form = ttk.Frame(canvas)
         self.form.bind("<Configure>", lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
@@ -271,11 +441,31 @@ class App(tk.Tk):
 
         right = ttk.Frame(page)
         right.pack(side="left", fill="both", expand=True)
-        self.package_figure, self.package_canvas = _plot_area(right)
         row = ttk.Frame(right)
-        row.pack(fill="x")
+        row.pack(fill="x", side="bottom", pady=(4, 0))
         self.button(row, "Export 3D CAD (STEP)...", self.export_step).pack(side="left")
-        self.button(row, "Next: analyse >", lambda: self.tabs.select(2)).pack(side="right")
+        ttk.Button(row, text="Next: analyse >", style="Accent.TButton",
+                   command=lambda: self.tabs.select(2)).pack(side="right")
+        self.views = ttk.Notebook(right)
+        self.views.pack(fill="both", expand=True)
+        flat = ttk.Frame(self.views)
+        self.views.add(flat, text="Drawing")
+        self.package_figure, self.package_canvas = _plot_area(flat)
+        solid = ttk.Frame(self.views)
+        self.views.add(solid, text="3D view")
+        options = ttk.Frame(solid)
+        options.pack(fill="x", pady=4)
+        self.show_mold = tk.BooleanVar(value=False)
+        ttk.Checkbutton(options, text="Show mold / lid", variable=self.show_mold,
+                        command=lambda: self.guarded(self.show_package_3d)).pack(side="left", padx=4)
+        ttk.Label(options, text="Cut away").pack(side="left", padx=(12, 4))
+        self.package_cut = tk.DoubleVar(value=1.0)
+        scale = ttk.Scale(options, from_=0.1, to=1.0, variable=self.package_cut, length=220)
+        scale.pack(side="left")
+        scale.bind("<ButtonRelease-1>", lambda _e: self.guarded(self.show_package_3d))
+        self.package_view = Viewer3D(solid)
+        self.package_view.pack(fill="both", expand=True)
+        self.views.bind("<<NotebookTabChanged>>", lambda _e: self.after(60, lambda: self.guarded(self.show_package_3d)))
 
     def _entry(self):
         chosen = self.library.selection()
@@ -285,7 +475,7 @@ class App(tk.Tk):
 
     def _select_package(self):
         entry = self._entry()
-        if entry is None:
+        if entry is None or self.restoring:
             return
         self.preset["values"] = list(entry.presets)
         self.preset.set(next(iter(entry.presets), ""))
@@ -395,9 +585,38 @@ class App(tk.Tk):
         self.package.materials.update(custom)
         draw_package(self.package_figure, self.package)
         self.package_canvas.draw()
+        self.dirty = True
+        self.show_package_3d()
         p = self.package
         self.status.set(f"Built {p.kind} {p.width:g} x {p.depth:g} x {p.height:.2f} mm, {p.power:g} W, "
                         f"{len(p.solids)} parts. Next: step 3, Analyse.")
+
+    def show_package_3d(self):
+        if self.package is None or self.views.index("current") != 1:
+            return
+        package = self.package
+        materials = {**matlib.library(), **package.materials}
+        colours = {i: catalog._COLOURS.get(materials[s.material].category, (0.6, 0.6, 0.6))
+                   for i, s in enumerate(package.solids)}
+        # Voxelise the boxes on their own faces, so the picture is exact.
+        order = sorted(range(len(package.solids)), key=lambda i: (package.solids[i].priority, i))
+        edges = [np.unique(np.round([v / MM for s in package.solids for v in (s.origin[a], s.origin[a] + s.size[a])], 7))
+                 for a in range(3)]
+        edges = [np.unique(np.concatenate([e, np.linspace(e[0], e[-1], 90)])) if a < 2 else e
+                 for a, e in enumerate(edges)]
+        centres = [0.5 * (e[1:] + e[:-1]) for e in edges]
+        ids = np.full([len(c) for c in centres], -1)
+        for index in order:
+            solid = package.solids[index]
+            inside = [(c > solid.origin[a] / MM) & (c < (solid.origin[a] + solid.size[a]) / MM)
+                      for a, c in enumerate(centres)]
+            ids[np.ix_(*inside)] = index
+        hide = () if self.show_mold.get() else ("mold", ".lid", "encapsulant", "tim1", "foot_", "glue_")
+        scene = dict(edges_mm=edges, ids=ids, names=[s.name for s in package.solids], colours=colours,
+                     cut=float(self.package_cut.get()), hide=hide)
+        same = self.package_kind_shown == (package.kind, package.width, package.depth)
+        self.package_view.show(scene, keep_view=same)
+        self.package_kind_shown = (package.kind, package.width, package.depth)
 
     def export_step(self):
         self.build_package()
@@ -516,6 +735,7 @@ class App(tk.Tk):
                          f"Energy balance error {result.balance_w:.1g} W, "
                          f"{'converged' if result.converged else 'NOT CONVERGED'}")
             self._show_slice("y")
+            self.show_result_3d()
 
         self.in_background("Solving the temperature map...", work, done)
 
@@ -570,34 +790,105 @@ class App(tk.Tk):
         self.tabs.add(page, text="4. Results")
         left = ttk.Frame(page)
         left.pack(side="left", fill="y")
-        self.report = tk.Text(left, width=62, font=("Consolas", 9), wrap="none")
+        self.report = tk.Text(left, width=46, font=("Consolas", 9), wrap="none", bg=theme.PANEL, fg=theme.TEXT,
+                              insertbackground=theme.TEXT, relief="flat", padx=10, pady=8)
         self.report.pack(fill="y", expand=True)
         for text, action in (("Save report...", self.save_report), ("Save metrics or Zth (CSV)...", self.save_csv),
                              ("Save plot (PNG)...", self.save_plot), ("Save 3D field (VTK)...", self.save_vtk),
                              ("Save project (JSON)...", self.save_json)):
             self.button(left, text, action).pack(fill="x")
-        right = ttk.Frame(page)
+        right = ttk.Frame(page, padding=(8, 0, 0, 0))
         right.pack(side="left", fill="both", expand=True)
-        row = ttk.Frame(right)
-        row.pack(fill="x")
-        ttk.Label(row, text="Cut plane normal to").pack(side="left")
+        self.result_views = ttk.Notebook(right)
+        self.result_views.pack(fill="both", expand=True)
+
+        flat = ttk.Frame(self.result_views)
+        self.result_views.add(flat, text="Heat map")
+        row = ttk.Frame(flat)
+        row.pack(fill="x", pady=4)
+        ttk.Label(row, text="Cut").pack(side="left")
         self.axis = ttk.Combobox(row, state="readonly", width=3, values=("x", "y", "z"))
         self.axis.set("z")
         self.axis.pack(side="left", padx=4)
         self.axis.bind("<<ComboboxSelected>>", lambda _e: self.guarded(lambda: self._show_slice(self.axis.get())))
         self.position = tk.DoubleVar(value=0.5)
-        ttk.Scale(row, from_=0.0, to=1.0, variable=self.position,
-                  command=lambda _v: self.guarded(self._move_slice)).pack(side="left", fill="x", expand=True)
-        self.button(row, "Hottest plane", lambda: self._show_slice(self.axis.get())).pack(side="left", padx=4)
-        self.button(row, "Zth curve", self._show_zth).pack(side="left")
-        self.zoom = tk.BooleanVar(value=True)
-        ttk.Checkbutton(row, text="Zoom to package", variable=self.zoom,
-                        command=lambda: self.guarded(lambda: self._show_slice(self.axis.get()))).pack(side="left", padx=4)
-        self.result_figure, self.result_canvas = _plot_area(right, toolbar=True)
+        ttk.Scale(row, from_=0.0, to=1.0, variable=self.position, length=180,
+                  command=lambda _v: self.guarded(self._move_slice)).pack(side="left", padx=4)
+        self.button(row, "Hottest", lambda: self._show_slice(self.axis.get())).pack(side="left", padx=2)
+        self.cmap = ttk.Combobox(row, state="readonly", width=16, values=list(COLOURMAPS))
+        self.cmap.set("Inferno")
+        self.cmap.pack(side="left", padx=6)
+        self.cmap.bind("<<ComboboxSelected>>", lambda _e: self.guarded(self._recolour))
+        self.zoom, self.isotherms, self.arrows = (tk.BooleanVar(value=v) for v in (True, True, False))
+        for label, var in (("Zoom", self.zoom), ("Isotherms", self.isotherms), ("Heat flow", self.arrows)):
+            ttk.Checkbutton(row, text=label, variable=var,
+                            command=lambda: self.guarded(self._redraw_slice)).pack(side="left", padx=4)
+        self.button(row, "Zth curve", self._show_zth).pack(side="left", padx=4)
+        self.readout = ttk.Label(flat, text="Move the pointer over the map to read temperatures",
+                                 foreground=theme.ACCENT)
+        self.readout.pack(anchor="e")
+        self.result_figure, self.result_canvas = _plot_area(flat, toolbar=True)
+        self.result_canvas.mpl_connect("motion_notify_event", self._hover)
+        self.probe = None
+        self.slice_at = None
+
+        solid = ttk.Frame(self.result_views)
+        self.result_views.add(solid, text="3D temperature")
+        row = ttk.Frame(solid)
+        row.pack(fill="x", pady=4)
+        ttk.Label(row, text="Cut away").pack(side="left")
+        self.result_cut = tk.DoubleVar(value=1.0)
+        scale = ttk.Scale(row, from_=0.05, to=1.0, variable=self.result_cut, length=240)
+        scale.pack(side="left", padx=4)
+        scale.bind("<ButtonRelease-1>", lambda _e: self.guarded(lambda: self.show_result_3d(keep=True)))
+        self.hide_board, self.hide_mold = tk.BooleanVar(value=False), tk.BooleanVar(value=False)
+        self.show_cells = tk.BooleanVar(value=False)
+        for label, var in (("Hide board", self.hide_board), ("Hide mold / lid", self.hide_mold),
+                           ("Show mesh", self.show_cells)):
+            ttk.Checkbutton(row, text=label, variable=var,
+                            command=lambda: self.guarded(lambda: self.show_result_3d(keep=True))).pack(
+                                side="left", padx=6)
+        self.button(row, "Save 3D picture...", self.save_picture).pack(side="right")
+        ttk.Label(row, text="drag: turn   right-drag: pan   wheel: zoom", foreground=theme.MUTED).pack(
+            side="right", padx=8)
+        self.result_view = Viewer3D(solid)
+        self.result_view.pack(fill="both", expand=True)
+        self.result_views.bind("<<NotebookTabChanged>>",
+                               lambda _e: self.after(60, lambda: self.guarded(self.show_result_3d)))
+
+    def show_result_3d(self, keep=False):
+        project = self.project
+        if project is None or project.result is None or self.result_views.index("current") != 1:
+            return
+        mesh = project.mesh
+        edges = [mesh.x_edges / MM, mesh.y_edges / MM, mesh.z_edges / MM]
+        ids = mesh.object_id
+        names = [s.name for s in mesh.sources]
+        hide = []
+        if self.hide_board.get():
+            hide += ["board", "vias"]
+        if self.hide_mold.get():
+            hide += ["mold", ".lid", "encapsulant", "foot_", "glue_"]
+        temperature = project.result.temperature - 273.15
+        if self.zoom.get() and self.focus_box:
+            keep_cells = [np.where((0.5 * (e[1:] + e[:-1]) >= self.focus_box[0][a] / MM)
+                                   & (0.5 * (e[1:] + e[:-1]) <= self.focus_box[1][a] / MM))[0]
+                          for a, e in enumerate(edges)]
+            edges = [e[k[0]: k[-1] + 2] for e, k in zip(edges, keep_cells)]
+            ids, temperature = (v[np.ix_(*keep_cells)] for v in (ids, temperature))
+        self.result_view.show(dict(edges_mm=edges, ids=ids, names=names, temperature=temperature,
+                                   cmap=COLOURMAPS[self.cmap.get()], cut=float(self.result_cut.get()),
+                                   hide=tuple(hide), show_edges=self.show_cells.get()), keep_view=keep)
+
+    def save_picture(self):
+        path = self._ask_save(".png", "PNG")
+        if path:
+            self.result_view.save_image(path)
 
     def _report(self, text):
         self.report.delete("1.0", "end")
         self.report.insert("1.0", text)
+        self.dirty = True
         self.tabs.select(3)
         self.status.set("Done.")
 
@@ -605,9 +896,24 @@ class App(tk.Tk):
         if self.project is None or self.project.result is None:
             return
         self.axis.set(axis)
+        self.slice_at = position
         window = self.focus_box if self.zoom.get() else None
-        plot_slice(self.project, axis, position, figure=self.result_figure, window=window)
+        self.probe = draw_slice(self.project, axis, position, figure=self.result_figure, window=window,
+                                cmap=COLOURMAPS[self.cmap.get()], isotherms=12 if self.isotherms.get() else 0,
+                                arrows=self.arrows.get())
         self.result_canvas.draw()
+
+    def _redraw_slice(self):
+        self._show_slice(self.axis.get(), self.slice_at)
+
+    def _recolour(self):
+        self._redraw_slice()
+        self.show_result_3d(keep=True)
+
+    def _hover(self, event):
+        value = self.probe(event.xdata, event.ydata) if self.probe and event.xdata is not None else None
+        self.readout.configure(text="" if value is None else
+                               f"{event.xdata:.2f}, {event.ydata:.2f} mm    {value:.2f} °C")
 
     def _move_slice(self):
         if self.project is None:
@@ -622,13 +928,15 @@ class App(tk.Tk):
         if self.zth_data is None:
             raise ValueError("Run Transient Zth in step 3 first.")
         times, z = self.zth_data
+        self.probe = None
+        self.result_views.select(0)
         self.result_figure.clear()
         ax = self.result_figure.add_subplot()
         ax.semilogx(times, z, color="#257de0", linewidth=2)
         ax.set_title("Junction-to-case transient impedance")
         ax.set_xlabel("Time (s)")
         ax.set_ylabel("Zth (K/W)")
-        ax.grid(color="#e7e7e7")
+        ax.grid(True, which="both", alpha=0.5)
         self.result_canvas.draw()
 
     def _ask_save(self, extension, label):
@@ -812,6 +1120,7 @@ class App(tk.Tk):
             self.project, self.focus_box = project, None
             self._report(project.result.summary())
             self._show_slice("z")
+            self.show_result_3d()
 
         self.in_background("Solving the model...", lambda: project.solve(**options), done)
 

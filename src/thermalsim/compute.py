@@ -11,6 +11,7 @@ from __future__ import annotations
 import atexit
 import os
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 
 import numba
 import numpy as np
@@ -67,8 +68,15 @@ def run_cases(function, arguments: list[tuple]) -> list:
         close_pool()
         _state["pool"] = ProcessPoolExecutor(shape[0], initializer=_start_worker, initargs=(shape[1],))
         _state["shape"] = shape
-    futures = [_state["pool"].submit(function, *args) for args in arguments]
-    return [future.result() for future in futures]
+    try:
+        futures = [_state["pool"].submit(function, *args) for args in arguments]
+        return [future.result() for future in futures]
+    except (BrokenProcessPool, RuntimeError) as error:
+        # Workers could not start (for example an unguarded script). Finish one at a time.
+        if not isinstance(error, BrokenProcessPool) and "bootstrapping" not in str(error):
+            raise
+        close_pool()
+        return [function(*args) for args in arguments]
 
 
 # -- multigrid -------------------------------------------------------------------

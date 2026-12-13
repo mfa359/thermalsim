@@ -16,7 +16,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-plot = ["matplotlib>=3.8"]
+plot = ["matplotlib>=3.8", "pyvista>=0.44", "pillow>=10"]
 cad = ["cadquery>=2.4", "trimesh>=4", "networkx>=3", "lxml>=5"]
 all = ["thermalsim[plot,cad]"]
 dev = ["thermalsim[all]", "pytest>=8"]
