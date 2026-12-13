@@ -11,6 +11,47 @@ Focus: **chip packaging and small boards.** Each milestone is a git commit.
 - [x] Numba multi-threaded solver, resource selector
 - [x] App: save/open with results, 3D viewer, 2D designer, heat maps
 - [x] Code review of the last GUI milestone (earlier code not reviewed)
-- [ ] Airflow (CFD) solver, checked against benchmarks
+- [ ] Airflow (CFD) solver, checked against benchmarks  ← **in progress, see below**
+- [ ] 3D modeller inside the app
+- [ ] 3D navigation and airflow streamlines
 - [ ] Validation against a measured or Icepak-simulated package
 - [ ] Code review of the solver, mesher and package templates
+
+## Start here next session
+
+Latest request: "put CFD, make it 3D modeling, simulation and navigation".
+
+### 1. CFD (written, not yet working)
+
+`src/thermalsim/cfd.py` and `tests/test_cfd.py` exist. **4 tests fail, 1 passes.**
+Nothing else imports `cfd`, so the rest of the app is unaffected.
+
+Known cause: in `_momentum`, transverse loop, `flow.u[t]` is already stored with
+axis `t` first. Replace `v = np.moveaxis(flow.u[t], t, 0)` with `v = flow.u[t]`.
+No benchmark has run yet, so expect more bugs after this one.
+
+Run: `& "$env:LOCALAPPDATA\thermalsim\venv\Scripts\python.exe" -m pytest tests/test_cfd.py -q`
+
+Targets: Poiseuille u_max = 1.5 U (2%) and dp/dx (4%); heated cavity Nusselt
+2.243 at Ra 1e4 and 4.519 at Ra 1e5 (5%); heated block energy balance (1%).
+
+Then: `Project.solve_flow()`, save/open of velocity and pressure in `session.py`,
+VTK velocity export, a CFD option in the app with a live residual plot and Stop
+button, and remove "No airflow (CFD) solution yet" from `README.md`.
+
+### 2. 3D modeller tab
+
+Use the shapes in `cad.py`: add primitives, move/rotate/scale, combine and cut,
+pattern, part tree, assign material and power, then simulate.
+
+### 3. 3D navigation (`view3d.py`)
+
+Preset views, orthographic toggle, zoom to fit, click to select a part,
+streamlines.
+
+## Working notes
+
+- `python` is not on PATH. Use the venv above; `.\setup.ps1` rebuilds it.
+- Snapshot: `.\checkpoint.ps1 <name>`. Git is in `C:\Program Files\Git\cmd`.
+- All tests other than CFD passed (96) before `cfd.py` was added.
+- Project skills and agents are in `.claude/`.
