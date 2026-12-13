@@ -1,70 +1,85 @@
-# thermalsim
+# ThermalSim
 
-Python modules for electronics thermal simulation, using an Icepak-style workflow:
-place objects in a cabinet, mesh, solve, and inspect temperatures.
+Thermal simulation for chip packages and small boards, with a desktop app and a
+Python library.
 
-This is a **conduction solver with correlation-based cooling, not a CFD code**.
-It does not solve for the air velocity or temperature field. Use it for early
-design trade-offs, and check important numbers against measurement or CFD.
+## Start
 
-## Install
+1. Once: right-click `setup.ps1` and choose **Run with PowerShell** (needs Python 3.12).
+2. Every time: double-click **Start ThermalSim.bat**.
 
-Needs Python 3.11 or newer. In PowerShell, from this folder:
+## Using the app
 
-```powershell
-py -3.12 -m venv .venv
-.venv\Scripts\python -m pip install -e ".[dev]"
-.venv\Scripts\python -m pytest
-.venv\Scripts\python examples\fan_cooled_box.py
-```
+| Step | What you do |
+|---|---|
+| 1. Package | Pick a template and size preset, edit dimensions, dies and power. See it as a drawing or in 3D. |
+| 2. Materials | Search the library, or add your own material. |
+| 3. Analyse | Temperature map, JEDEC metrics, or transient Zth. |
+| 4. Results | Heat map (cut plane, isotherms, heat-flow arrows, pointer readout) and rotatable 3D. |
+| 2D designer | Draw a cross-section, or take one from a package, and solve it in seconds. |
+| CAD / board import | STEP, IGES, BREP, STL, OBJ, PLY, OFF, glTF, 3MF, or an IDF board. |
 
-## Quick start
+**Save** writes a `.tsim` file with the setup and the solved results. **Computer
+resources** (bottom left) sets how many processor threads are used.
+
+For a die with uneven power, use **Power map (CSV)**: a grid of watts, top row
+at the +y edge.
+
+## Package library
+
+QFN, QFP, SOIC, DPAK/D2PAK, power module, wire-bond BGA, LGA, flip-chip BGA,
+FC-CSP, WLCSP, fan-out, stacked die, package-on-package, SiP, 2.5D interposer,
+2.5D silicon bridge, 3D-IC.
+
+Presets are typical body sizes, not a vendor's drawing. Check dimensions against
+your datasheet.
+
+## Python
 
 ```python
-from thermalsim import MM, PCB, Component, CopperLayer, Project
+from thermalsim import catalog, jedec
+from thermalsim.packages import Die
 
-p = Project((100*MM, 80*MM, 30*MM), ambient_c=25)
-board = p.add(PCB("board", (10*MM, 10*MM, 10*MM), (80*MM, 60*MM, 1.6*MM), "fr4",
-                  copper=(CopperLayer(0.8, 35e-6), CopperLayer(0.8, 35e-6))))
-chip = Component("chip", (0, 0, 0), (10*MM, 10*MM, 1.5*MM), "mold_compound",
-                 power=1.0, theta_jc=10.0, theta_jb=15.0)
-p.add(chip.place_on(board, 35*MM, 25*MM))
-result = p.solve()          # open air, natural convection and radiation
-print(result.summary())
-p.write_vtk("board.vtk")    # open in ParaView
+die = Die(width=4, depth=4, thickness=0.2, power=1.5)   # millimetres and watts
+package = catalog.make("QFN", preset="7x7-48", die=die)
+print(jedec.characterise(package))                       # K/W
+catalog.to_step(package, "qfn.step")                     # 3D CAD
 ```
 
-Inputs are SI (metres, watts). `ambient_c` and other `_c` arguments are Celsius.
-Temperatures on the result object are **kelvin**; `summary()` prints Celsius.
+Modelling your own parts (millimetres):
 
-## What is modelled
+```python
+from thermalsim import cad
+sink = cad.box(20, 20, 2)
+for i in range(6):
+    sink += cad.box(1, 20, 8, at=(i * 3.8, 0, 2))
+sink.export("sink.step")
+```
 
-| Feature | How |
-|---|---|
-| Geometry | Axis-aligned boxes on a cartesian mesh snapped to every face |
-| Conduction | 3D finite volume, orthotropic, with contact resistance |
-| PCB | Homogenized in-plane and through-plane k from the copper stackup |
-| Packages | Two-resistor junction model (theta_jc, theta_jb) |
-| Heatsinks | Solid base plus a compact plate-fin channel model |
-| Fans | One fan curve against one quadratic system loss |
-| Air | Fixed ambient, or one well-mixed enclosure temperature |
-| Convection | Natural, forced and mixed correlations, or a fixed h |
-| Radiation | Linearized, from each surface to the local air or ambient temperature |
-| Solve | Steady or transient (backward Euler) |
-| Output | Text summary and VTK |
+`examples/fan_cooled_box.py` shows the lower-level cabinet API (metres), which
+also has cold plates, Joule heating, fans and parameter sweeps.
 
-## Limits compared with Ansys Icepak
+## How far to trust the numbers
 
-- No Navier-Stokes solution: no flow field, recirculation, hot spots in the air,
-  or turbulence models. Forced convection uses one bulk velocity.
-- No surface-to-surface radiation or view factors.
-- Boxes only: no cylinders, angled parts or CAD / ECAD import.
-- No Joule heating, liquid cold plates, Delphi multi-resistor networks,
-  parametric studies or GUI.
-- Meshes are limited to 400,000 cells by default and use a direct solver.
+The solver computes heat conduction in the solids. Cooling to air comes from
+standard convection and radiation formulas.
 
-## Verification
+- **No airflow (CFD) solution yet.**
+- **Not validated** against measurements, Icepak or published package data. The
+  tests check the solver against hand-calculable cases and energy balance.
+- Solder balls, bumps and laminates are replaced by equivalent layers.
+- Material values are typical handbook figures, not Ansys Granta data.
+- theta-JC assumes a perfect cold surface.
+- Curved CAD surfaces become stair steps on the grid.
+- 2D results run hotter than 3D, since heat cannot spread into the page.
+- SolidWorks, Parasolid, CATIA and Inventor files cannot be read: export STEP.
 
-The tests compare against closed-form conduction, junction-network and energy
-balance cases. The convection correlations have not been compared with test data
-or with CFD for a complete product.
+Before using a number for a design decision, compare one package you know with
+this tool.
+
+## Development
+
+```powershell
+$py = "$env:LOCALAPPDATA\thermalsim\venv\Scripts\python.exe"
+& $py -m pytest
+```

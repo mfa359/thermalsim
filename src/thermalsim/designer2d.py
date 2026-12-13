@@ -157,7 +157,10 @@ class Designer2D(ttk.Frame):
     def apply(self) -> None:
         if self.selected is None:
             raise ValueError("Click a rectangle first, or use Add.")
-        self.model.rects[self.selected] = Rect(**self._values())
+        values = self._values()
+        if any(r.name == values["name"] for i, r in enumerate(self.model.rects) if i != self.selected):
+            raise ValueError(f"Another rectangle is already called '{values['name']}'")
+        self.model.rects[self.selected] = Rect(**values)
         self.redraw()
 
     def add(self) -> None:

@@ -102,6 +102,10 @@ def solve(model: Model2D, materials=None) -> Result2D:
             raise ValueError(f"{rect.name}: size must be positive and power not negative")
         if rect.material not in materials:
             raise KeyError(f"{rect.name}: unknown material '{rect.material}'")
+    names = [r.name for r in model.rects]
+    repeated = sorted({n for n in names if names.count(n) > 1})
+    if repeated:
+        raise ValueError(f"Rectangle names must be unique; repeated: {', '.join(repeated)}")
     x = _axis([v for r in model.rects for v in (r.x, r.x + r.width)], model.cell)
     z = _axis([v for r in model.rects for v in (r.z, r.z + r.height)], model.cell)
     nx, nz = len(x) - 1, len(z) - 1
@@ -203,6 +207,11 @@ def from_package(package, *, at: float | None = None, ambient_c: float = 25.0) -
     face = "top" if package.case_side == "top" else "bottom"
     edges = {side: Edge() for side in SIDES}
     edges[face] = Edge("temperature", ambient_c)
+    seen: dict[str, int] = {}
+    for rect in rects:
+        seen[rect.name] = seen.get(rect.name, 0) + 1
+        if seen[rect.name] > 1:
+            rect.name = f"{rect.name}_{seen[rect.name]}"
     used = {r.material for r in rects}
     custom = [asdict(m) for name, m in package.materials.items() if name in used]
     return Model2D(rects, depth=round(depth / MM, 6), ambient_c=ambient_c,

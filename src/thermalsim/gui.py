@@ -9,6 +9,7 @@ from __future__ import annotations
 import csv
 import dataclasses
 import inspect
+import json
 import re
 import threading
 import tkinter as tk
@@ -139,7 +140,7 @@ class App(tk.Tk):
         self.minsize(1100, 700)
         theme.apply(self)
         self.path: Path | None = None
-        self.dirty = False
+        self.saved_state = None
         self.restoring = False
         self._title()
         self.materials = matlib.library()
@@ -186,6 +187,8 @@ class App(tk.Tk):
         self.tabs.add(self.designer, text="2D designer")
         self._import_tab()
         self.library.selection_set("FCBGA")
+        self.update()  # let the first package build before recording the clean state
+        self._mark_saved()
 
     def set_resources(self):
         if getattr(self, "busy", False):
@@ -197,6 +200,22 @@ class App(tk.Tk):
     def _title(self):
         name = self.path.name if self.path else "Untitled"
         self.title(f"{name} - ThermalSim")
+
+    def _snapshot(self) -> str:
+        """Everything the user can change, for telling whether work would be lost."""
+        state = self.session_state()
+        del state["tab"]
+        state["parts"] = [(b["body"].name, b["material"], b["power"]) for b in self.bodies]
+        if self.project is not None:
+            state["objects"] = [(o.name, o.material, o.power) for o in self.project.objects]
+        return json.dumps(state, default=str)
+
+    def _mark_saved(self):
+        self.saved_state = self._snapshot()
+
+    @property
+    def dirty(self) -> bool:
+        return self.saved_state is not None and self._snapshot() != self.saved_state
 
     def _discard_ok(self) -> bool:
         if not self.dirty:
@@ -245,7 +264,7 @@ class App(tk.Tk):
         if project is None and self.bodies:
             project = self._project_from_bodies()
         save_session(self.path, self.session_state(), project)
-        self.dirty = False
+        self._mark_saved()
         self._title()
         solved = project is not None and project.result is not None
         self.status.set(f"Saved {self.path.name}" + (" with solved results" if solved else ""))
@@ -257,10 +276,15 @@ class App(tk.Tk):
             self.path = Path(chosen)
             self.save()
 
-    def new_file(self):
-        if not self._discard_ok():
-            return
+    def _reset(self):
+        """Return every part of the window to the start-up state."""
+        self.path = None
+        self._title()
+        self.package, self.package_kind_shown, self.dies, self.die_key, self.fields = None, None, [], None, {}
+        self.package_figure.clear()
+        self.package_canvas.draw()
         self.project, self.bodies, self.metrics, self.zth_data, self.focus_box = None, [], {}, None, None
+        self.probe, self.slice_at = None, None
         self.materials = matlib.library()
         self._fill_materials()
         self.report.delete("1.0", "end")
@@ -270,10 +294,14 @@ class App(tk.Tk):
         self.designer.set_model(Model2D(cell=0.1))
         self.library.selection_set("FCBGA")
         self._select_package()
+        self.update()
         self.tabs.select(0)
-        self.path, self.dirty = None, False
-        self._title()
 
+    def new_file(self):
+        if not self._discard_ok():
+            return
+        self._reset()
+        self._mark_saved()
     def open_file(self):
         if not self._discard_ok():
             return
@@ -282,7 +310,20 @@ class App(tk.Tk):
             self.load(Path(chosen))
 
     def load(self, path: Path):
-        state, project = load_session(path)
+        state, project = load_session(path)  # a bad file fails here, before anything changes
+        self._reset()
+        try:
+            self._restore(state, project)
+        except Exception:
+            self._reset()
+            self._mark_saved()
+            raise
+        self.path = path
+        self._title()
+        self._mark_saved()
+        self.status.set(f"Opened {path.name}")
+
+    def _restore(self, state, project):
         self.materials = matlib.library()
         for item in state["materials"]:
             item = {k: tuple(v) if isinstance(v, list) else v for k, v in item.items()}
@@ -332,9 +373,6 @@ class App(tk.Tk):
             self.result_canvas.draw()
         if state["design2d_solved"]:
             self.designer.solve()
-        self.path, self.dirty = path, False
-        self._title()
-        self.status.set(f"Opened {path.name}")
 
     # -- shared -----------------------------------------------------------------
     def guarded(self, action):
@@ -585,7 +623,6 @@ class App(tk.Tk):
         self.package.materials.update(custom)
         draw_package(self.package_figure, self.package)
         self.package_canvas.draw()
-        self.dirty = True
         self.show_package_3d()
         p = self.package
         self.status.set(f"Built {p.kind} {p.width:g} x {p.depth:g} x {p.height:.2f} mm, {p.power:g} W, "
@@ -888,7 +925,6 @@ class App(tk.Tk):
     def _report(self, text):
         self.report.delete("1.0", "end")
         self.report.insert("1.0", text)
-        self.dirty = True
         self.tabs.select(3)
         self.status.set("Done.")
 
