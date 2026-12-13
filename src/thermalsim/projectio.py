@@ -67,6 +67,8 @@ def to_dict(project: Project) -> dict:
         "objects": [_object_to_dict(o) for o in project.objects],
         "fans": [dataclasses.asdict(f) for f in project.fans],
         "currents": [dataclasses.asdict(c) for c in project.currents],
+        "refinements": project.refinements,
+        "held": project.held,
     }
 
 
@@ -94,6 +96,10 @@ def from_dict(data: dict) -> Project:
     for item in data.get("currents", []):
         item = {key: _tuple(value) if isinstance(value, list) else value for key, value in item.items()}
         project.add_current(Current(**item))
+    for box, cell in data.get("refinements", []):
+        project.refine(_tuple(box), cell)
+    for name, celsius, outside in data.get("held", []):
+        project.hold_temperature(name, celsius, outside=_tuple(outside) if outside else None)
     return project
 
 

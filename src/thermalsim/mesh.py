@@ -61,6 +61,7 @@ class Mesh:
     gravity: tuple[float, float, float]
     cell_volume: np.ndarray = field(repr=False)
     sinks: list = field(default_factory=list, repr=False)
+    solver_cache: dict = field(default_factory=dict, repr=False)
 
     @property
     def shape(self) -> tuple[int, int, int]:
@@ -97,9 +98,17 @@ def _subdivide(edges: np.ndarray, max_cell: float) -> np.ndarray:
     return np.array(out, dtype=float)
 
 
-def _axis_edges(length: float, planes: list[float], max_cell: float) -> np.ndarray:
+def _axis_edges(length: float, planes: list[float], max_cell: float, fine=()) -> np.ndarray:
+    """fine holds (low, high, cell) intervals that need a smaller cell."""
+    planes = [*planes, *(v for low, high, _ in fine for v in (low, high))]
     inside = [plane for plane in planes if 1e-12 < plane < length - 1e-12]
-    return _subdivide(_unique([0.0, length, *inside]), max_cell)
+    edges = _unique([0.0, length, *inside])
+    out = [edges[:1]]
+    for left, right in zip(edges[:-1], edges[1:]):
+        middle = 0.5 * (left + right)
+        cell = min([max_cell, *(c for low, high, c in fine if low <= middle <= high)])
+        out.append(_subdivide(np.array([left, right]), cell)[1:])
+    return np.concatenate(out)
 
 
 def _family(side: str, gravity: tuple[float, float, float]) -> str:
@@ -218,6 +227,7 @@ def build_mesh(
     gravity: tuple[float, float, float] = (0.0, 0.0, -1.0),
     dirichlet_sides: dict[str, float] | None = None,
     cell_budget: int = 400_000,
+    refinements: list | None = None,
 ) -> Mesh:
     if max_cell <= 0:
         raise ValueError("max_cell must be positive")
@@ -230,9 +240,11 @@ def build_mesh(
         xs.extend((solid.origin[0], solid.origin[0] + solid.size[0]))
         ys.extend((solid.origin[1], solid.origin[1] + solid.size[1]))
         zs.extend((solid.origin[2], solid.origin[2] + solid.size[2]))
-    x_edges = _axis_edges(domain[0], xs, max_cell)
-    y_edges = _axis_edges(domain[1], ys, max_cell)
-    z_edges = _axis_edges(domain[2], zs, max_cell)
+    x_edges, y_edges, z_edges = (
+        _axis_edges(domain[a], planes, max_cell,
+                    [(low[a], high[a], cell) for (low, high), cell in (refinements or [])])
+        for a, planes in enumerate((xs, ys, zs))
+    )
     nx, ny, nz = len(x_edges) - 1, len(y_edges) - 1, len(z_edges) - 1
     if nx * ny * nz > cell_budget:
         raise ValueError(

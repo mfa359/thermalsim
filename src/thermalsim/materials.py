@@ -19,6 +19,10 @@ class Material:
     emissivity: float = 0.8
     resistivity: float | None = None  # ohm m at 20 C; None means not a conductor
     resistivity_alpha: float = 0.0  # 1/K
+    category: str = "User"
+    k_exponent: float = 0.0  # k(T) = k * (T / 298.15) ** k_exponent
+    k_range: tuple[float, float] | None = None
+    note: str = ""
 
     def conductivity(self) -> tuple[float, float, float]:
         return as_conductivity(self.k)
@@ -84,19 +88,7 @@ def pcb_conductivity(
 
 
 def default_library() -> dict[str, Material]:
-    """Nominal electronics materials. Replace any entry on a project to override it."""
-    items = [
-        Material("aluminum_6061", 167.0, 2700.0, 896.0, 0.80, 3.99e-8, 0.0039),  # anodized
-        Material("aluminum_polished", 200.0, 2700.0, 896.0, 0.05, 2.82e-8, 0.0039),
-        Material("copper", 385.0, 8960.0, 385.0, 0.05, 1.72e-8, 0.0039),
-        Material("fr4", (0.81, 0.81, 0.29), 1850.0, 1100.0, 0.90),
-        Material("silicon", 148.0, 2330.0, 700.0, 0.70),
-        Material("mold_compound", 0.9, 1900.0, 900.0, 0.92),
-        Material("solder_sac", 58.0, 7400.0, 230.0, 0.40),
-        Material("tim", 5.0, 2500.0, 1000.0, 0.90),
-        Material("steel", 15.0, 8000.0, 500.0, 0.70),
-        Material("plastic_abs", 0.18, 1050.0, 1400.0, 0.92),
-        Material("ceramic_al2o3", 25.0, 3900.0, 780.0, 0.70),
-        Material("air_solid", 0.026, 1.18, 1007.0, 0.0),
-    ]
-    return {item.name: item for item in items}
+    """The packaging material library. Replace any entry on a project to override it."""
+    from thermalsim.matlib import library
+
+    return library()

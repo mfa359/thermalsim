@@ -46,6 +46,8 @@ class Project:
         self.fans: list[Fan] = []
         self.currents: list[Current] = []
         self.current_results: dict = {}
+        self.refinements: list = []
+        self.held: list = []
         self.mesh: Mesh | None = None
         self.result: SolveResult | None = None
 
@@ -62,6 +64,19 @@ class Project:
         self.mesh = None
         self.result = None
         return obj
+
+    def refine(self, box: tuple, cell: float) -> None:
+        """Use cells no larger than `cell` inside box ((x0, y0, z0), (x1, y1, z1))."""
+        if cell <= 0:
+            raise ValueError("Refinement cell size must be positive")
+        self.refinements.append((box, float(cell)))
+
+    def hold_temperature(self, name: str, celsius: float, *, outside=None) -> None:
+        """Hold an object's cells at a temperature, like an ideal cold plate.
+
+        outside ((x0, y0), (x1, y1)) restricts this to cells outside that rectangle.
+        """
+        self.held.append((name, float(celsius), outside))
 
     def add_current(self, current: Current) -> Current:
         """Add a DC current path; its Joule loss is solved together with temperature."""
@@ -117,6 +132,7 @@ class Project:
         initial_c: float | None = None,
         store_fields: bool = False,
         verbose: bool = False,
+        temperature_dependent: bool = True,
     ) -> SolveResult:
         """Solve steady or transient temperatures.
 
@@ -144,6 +160,7 @@ class Project:
             max_cell=self.max_cell if max_cell is None else max_cell,
             gravity=self.gravity,
             dirichlet_sides=sides,
+            refinements=self.refinements,
         )
         ambient = self.ambient_c + 273.15
         inlet = ambient if inlet_c is None else inlet_c + 273.15
@@ -171,13 +188,67 @@ class Project:
             initial=initial,
             store_fields=store_fields,
             verbose=verbose,
-            sinks=self._coolant_sinks(self.mesh),
+            sinks=self._coolant_sinks(self.mesh) + self._held_sinks(self.mesh),
         )
-        if not self.currents:
+        varying = temperature_dependent and any(
+            self.materials[o.material].k_exponent for o in self.mesh.sources
+            if o.material in self.materials
+        )
+        if varying and mode == "steady":
+            self.result = self._solve_varying_k(options, ambient, tol, max_iter)
+        elif self.currents:
+            self.result = self._solve_with_currents(options, ambient, tol, max_iter)
+        else:
             self.result = solve_model(self.mesh, **options)
-            return self.result
-        self.result = self._solve_with_currents(options, ambient, tol, max_iter)
         return self.result
+
+    def _solve_varying_k(self, options, ambient, tol, max_iter):
+        """Repeat the solve, updating k(T) cell by cell, until temperatures settle."""
+        mesh = self.mesh
+        base = (mesh.kx.copy(), mesh.ky.copy(), mesh.kz.copy())
+        exponent = np.zeros(mesh.shape)
+        for index, source in enumerate(mesh.sources):
+            if source.material in self.materials:
+                exponent[mesh.object_id == index] = self.materials[source.material].k_exponent
+        half = [(face, face.k_over_half) for face in mesh.faces if face.dest == "dirichlet"]
+        cell_of = np.zeros((mesh.n_dof, 3), dtype=int)
+        cell_of[mesh.dof[mesh.dof >= 0]] = np.argwhere(mesh.dof >= 0)
+        previous = None
+        for _ in range(max_iter):
+            if self.currents:
+                result = self._solve_with_currents(options, ambient, tol, max_iter)
+            else:
+                result = solve_model(mesh, **options)
+            solid = mesh.dof >= 0
+            temperature = result.temperature
+            if previous is not None and np.max(np.abs(temperature[solid] - previous)) < tol:
+                return result
+            previous = temperature[solid].copy()
+            factor = np.ones(mesh.shape)
+            factor[solid] = (np.clip(temperature[solid], 150.0, 900.0) / 298.15) ** exponent[solid]
+            mesh.kx, mesh.ky, mesh.kz = (k * factor for k in base)
+            for face, value in half:
+                face.k_over_half = value * factor[tuple(cell_of[face.dof])]
+        result.converged = False
+        return result
+
+    def _held_sinks(self, mesh: Mesh) -> list:
+        sinks = []
+        names = [source.name for source in mesh.sources]
+        x = 0.5 * (mesh.x_edges[:-1] + mesh.x_edges[1:])
+        y = 0.5 * (mesh.y_edges[:-1] + mesh.y_edges[1:])
+        for name, celsius, outside in self.held:
+            mask = mesh.object_id == names.index(name)
+            if outside is not None:
+                (x0, y0), (x1, y1) = outside
+                inner = ((x > x0) & (x < x1))[:, None] & ((y > y0) & (y < y1))[None, :]
+                mask = mask & ~inner[:, :, None]
+            if not mask.any():
+                raise RuntimeError(f"{name}: no cells to hold at a temperature")
+            # A conductance far above any conduction path makes these cells isothermal.
+            share = 1e5 * mesh.cell_volume[mask] / mesh.cell_volume[mask].sum()
+            sinks.append((mesh.dof[mask], share, celsius + 273.15))
+        return sinks
 
     def _solve_with_currents(self, options, ambient, tol, max_iter):
         base = self.mesh.power.copy()

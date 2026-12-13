@@ -73,6 +73,8 @@ class Solid:
     priority: int = 10
     power: float = 0.0
     contact_resistance: float = 0.0
+    # Overall size used for convection correlations when this is one layer of an assembly.
+    convection_size: tuple[float, float, float] | None = None
 
     def validate(self) -> None:
         _positive_size(self.name, self.size)

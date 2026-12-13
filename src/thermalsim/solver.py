@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from scipy.sparse import coo_matrix, diags
-from scipy.sparse.linalg import spsolve
+from scipy.sparse.linalg import cg, spsolve
 
 from thermalsim.airprops import air_at
 from thermalsim.correlations import (
@@ -83,9 +83,7 @@ def solve_model(
     zone = n - 1 if n_zone else None
     for offset, junction in enumerate(junctions):
         junction.dof = mesh.n_dof + offset
-    # Empty cells have k = 0. Their infinite resistance is masked out of the pairs.
-    with np.errstate(divide="ignore"):
-        pairs = conduction_pairs(mesh)
+    pairs = conduction_pairs(mesh)
     # A sink is (cell dofs, conductance per dof, fixed temperature), for example coolant.
     mesh.sinks = list(sinks or [])
     if not mesh.sinks and not _has_anchor(mesh, air_mode, flow.mass_flow, fixed_h, radiation):
@@ -200,6 +198,7 @@ def build_junctions(mesh: Mesh, components: list[Component]) -> list[Junction]:
     return junctions
 
 
+@np.errstate(divide="ignore")  # empty cells have k = 0 and are masked out
 def conduction_pairs(mesh: Mesh) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     dof = mesh.dof
     dx = np.diff(mesh.x_edges)
@@ -289,7 +288,7 @@ def _one_iteration(
     matrix, rhs = _assemble(
         mesh, pairs, junctions, zone, flow, ambient, t_inlet, dt=dt, t_old=t_old
     )
-    solved = _solve_linear(matrix, rhs)
+    solved = _solve_linear(matrix, rhs, mesh.solver_cache)
     delta = float(np.max(np.abs(solved - temperature))) if solved.size else 0.0
     return solved, delta
 
@@ -307,12 +306,6 @@ def _assemble(mesh, pairs, junctions, zone, flow, ambient, t_inlet, *, dt, t_old
         rows.append(int(i))
         cols.append(int(j))
         data.append(float(value))
-
-    for left, right, conductance in zip(*pairs):
-        add(left, left, conductance)
-        add(right, right, conductance)
-        add(left, right, -conductance)
-        add(right, left, -conductance)
 
     for face in mesh.faces:
         _assemble_face(face, add, rhs, zone, ambient)
@@ -338,11 +331,11 @@ def _assemble(mesh, pairs, junctions, zone, flow, ambient, t_inlet, *, dt, t_old
     solid = mesh.dof >= 0
     rhs[: mesh.n_dof] += mesh.power[solid]
 
-    if rows:
-        matrix = coo_matrix((data, (rows, cols)), shape=(n, n)).tocsr()
-    else:
-        matrix = coo_matrix((n, n)).tocsr()
-
+    left, right, conductance = pairs
+    all_rows = np.concatenate([left, right, left, right, np.array(rows, dtype=int)])
+    all_cols = np.concatenate([left, right, right, left, np.array(cols, dtype=int)])
+    all_data = np.concatenate([conductance, conductance, -conductance, -conductance, np.array(data)])
+    matrix = coo_matrix((all_data, (all_rows, all_cols)), shape=(n, n)).tocsr()
     if dt is not None:
         if t_old is None:
             raise ValueError("Transient assembly needs the temperature at the start of the step")
@@ -452,14 +445,44 @@ def _apply_heatsinks(mesh, temperature, t_zone, flow, ambient, pressure, air_mod
             face.extra_g = float(conductance * portion)
 
 
-def _solve_linear(matrix, rhs: np.ndarray) -> np.ndarray:
+def _sparse_solve(matrix, rhs: np.ndarray, cache: dict | None = None) -> np.ndarray:
+    """Direct solve for small systems; multigrid-preconditioned CG for large ones.
+
+    The thermal matrix is symmetric positive definite, so CG applies. A direct
+    factorisation of a 3D mesh grows far too slowly past a few tens of thousands.
+    cache keeps the multigrid hierarchy and last answer between nonlinear
+    iterations, where only the boundary coefficients change.
+    """
+    if matrix.shape[0] > 4_000:
+        try:
+            import pyamg
+        except ImportError:
+            return spsolve(matrix, rhs)
+        cache = {} if cache is None else cache
+        for _attempt in range(2):
+            fresh = cache.get("shape") != matrix.shape
+            if fresh:
+                hierarchy = pyamg.smoothed_aggregation_solver(
+                    matrix.tocsr(), symmetry="symmetric", strength=("symmetric", {"theta": 0.02}))
+                cache.update(shape=matrix.shape, preconditioner=hierarchy.aspreconditioner(), x=None)
+            solution, info = cg(matrix, rhs, x0=cache["x"], rtol=1e-10, maxiter=200,
+                                M=cache["preconditioner"])
+            if info == 0:
+                cache["x"] = solution
+                return solution
+            cache.clear()
+            if fresh:
+                break
+    return spsolve(matrix, rhs)
+
+def _solve_linear(matrix, rhs: np.ndarray, cache: dict | None = None) -> np.ndarray:
     diagonal = np.asarray(matrix.diagonal()).ravel()
     if diagonal.size == 0 or np.any(diagonal <= 0.0):
         raise RuntimeError(
             "A temperature is insulated from every other temperature. "
             "Add convection, radiation, coolant flow, or a fixed-temperature face."
         )
-    solution = spsolve(matrix, rhs)
+    solution = _sparse_solve(matrix, rhs, cache)
     if not np.all(np.isfinite(solution)):
         raise RuntimeError("The thermal system returned a non-finite temperature.")
     return np.asarray(solution, dtype=float).reshape(-1)
@@ -593,14 +616,15 @@ def _index_of(mesh: Mesh, name: str) -> int:
 
 
 def _lengths(solid, gravity, flow_axis: str) -> tuple[float, float, float]:
+    size = solid.convection_size or solid.size
     direction = np.abs(np.array(gravity, dtype=float))
     vertical_axis = int(np.argmax(direction))
     horizontal_axes = [axis for axis in (0, 1, 2) if axis != vertical_axis]
-    length_a = solid.size[horizontal_axes[0]]
-    length_b = solid.size[horizontal_axes[1]]
+    length_a = size[horizontal_axes[0]]
+    length_b = size[horizontal_axes[1]]
     horizontal = (length_a * length_b) / (2.0 * (length_a + length_b))
     flow_index = "xyz".index(flow_axis[-1])
-    return solid.size[vertical_axis], horizontal, solid.size[flow_index]
+    return size[vertical_axis], horizontal, size[flow_index]
 
 
 def _fixed_h(convection) -> float | None:

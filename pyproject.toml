@@ -10,11 +10,15 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "numpy>=1.26",
-    "scipy>=1.11",
+    "scipy>=1.12",
+    "pyamg>=5",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8"]
+plot = ["matplotlib>=3.8"]
+cad = ["cadquery>=2.4", "trimesh>=4", "networkx>=3", "lxml>=5"]
+all = ["thermalsim[plot,cad]"]
+dev = ["thermalsim[all]", "pytest>=8"]
 
 [tool.setuptools.packages.find]
 where = ["src"]
