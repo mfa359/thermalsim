@@ -9,11 +9,15 @@ from tkinter import ttk
 import numpy as np
 
 from thermalsim import jedec, theme
+from thermalsim.airflow import FanCurve
 from thermalsim.cfd import FlowResult
+from thermalsim.objects import Fan, Opening
 
 MM = 1e-3
 PACKAGE, MODEL = "Package on test board", "Imported or opened model"
 NATURAL, FORCED, SEALED = "Natural convection (open room)", "Forced air along +x", "Sealed box"
+VENTED, FANNED = "Box with two vents", "Box with fan and vent"
+_ADDED = ("cfd_vent_in", "cfd_vent_out", "cfd_fan")
 
 NOTE = ("CFD uses first-order differencing and no\n"
         "wall functions, and is not validated against\n"
@@ -28,6 +32,22 @@ def auto_air(project) -> tuple[float, float]:
     high = np.max([np.add(o.origin, o.size) for o in project.objects], axis=0)
     length = float(max(high[0] - low[0], high[1] - low[1]))
     return min(max(0.2 * length, 0.01), 0.04), min(max(0.5 * length, 0.02), 0.08)
+
+
+def add_vents(project, cell: float, percent: float, curve: FanCurve | None = None) -> None:
+    """Cut a centred vent in the -x and +x walls, with a fan in the -x one if a curve is given."""
+    if not 0 < percent <= 100:
+        raise ValueError("Vent area must be above 0 and at most 100 %")
+    project.objects = [o for o in project.objects if o.name not in _ADDED]
+    project.fans = [f for f in project.fans if f.name not in _ADDED]
+    length, width, height = project.size
+    share = (percent / 100) ** 0.5
+    size = (cell, share * width, share * height)
+    y, z = 0.5 * (width - size[1]), 0.5 * (height - size[2])
+    project.add(Opening("cfd_vent_in", (0.0, y, z), size))
+    project.add(Opening("cfd_vent_out", (length - cell, y, z), size))
+    if curve is not None:
+        project.add(Fan("cfd_fan", curve, axis="+x", origin=(0.0, y, z), size=(1e-7, size[1], size[2])))
 
 
 def auto_cell(project) -> float:
@@ -52,26 +72,37 @@ class AirflowPanel(ttk.LabelFrame):
         self.turbulence = tk.StringVar(value="Mixing length")
         self.radiation = tk.BooleanVar(value=True)
         self.iterations = tk.StringVar(value="600")
-        rows = (("Model", self.source, (PACKAGE, MODEL)), ("Cooling", self.cooling, (NATURAL, FORCED, SEALED)),
-                ("Air speed (m/s), forced only", self.speed, None), ("Air added round the model (mm)", self.air, None),
-                ("Largest air cell (mm)", self.cell, None),
-                ("Turbulence", self.turbulence, ("Mixing length", "Laminar")),
-                ("Most iterations", self.iterations, None))
+        self.accuracy = tk.StringVar(value="Standard")
+        self.vent = tk.StringVar(value="25")
+        self.fan_pressure = tk.StringVar(value="20")
+        self.fan_flow = tk.StringVar(value="2")
+        self.duration = tk.StringVar(value="0")
+        self.time_step = tk.StringVar(value="5")
+        rows = (("Model", self.source, (PACKAGE, MODEL)),
+                ("Cooling", self.cooling, (NATURAL, FORCED, SEALED, VENTED, FANNED)),
+                ("Air speed (m/s), forced only", self.speed, None), ("Vent area (% of wall)", self.vent, None),
+                ("Fan max pressure (Pa)", self.fan_pressure, None), ("Fan max flow (litre/s)", self.fan_flow, None),
+                ("Air added round model (mm)", self.air, None), ("Largest air cell (mm)", self.cell, None),
+                ("Turbulence", self.turbulence, ("Mixing length", "k-epsilon", "Laminar")),
+                ("Accuracy", self.accuracy, ("Standard", "Second order")),
+                ("Duration (s), 0 = steady", self.duration, None), ("Time step (s)", self.time_step, None),
+                ("Most iterations (steady)", self.iterations, None))
         for index, (text, var, values) in enumerate(rows):
-            ttk.Label(left, text=text).grid(row=index, column=0, sticky="w")
+            row, column = index % 7, 2 * (index // 7)
+            ttk.Label(left, text=text).grid(row=row, column=column, sticky="w", padx=(0 if column == 0 else 10, 0))
             if values:
-                widget = ttk.Combobox(left, textvariable=var, values=values, state="readonly", width=28)
+                widget = ttk.Combobox(left, textvariable=var, values=values, state="readonly", width=22)
             else:
-                widget = ttk.Entry(left, textvariable=var, width=14)
-            widget.grid(row=index, column=1, sticky="w", padx=6, pady=1)
+                widget = ttk.Entry(left, textvariable=var, width=12)
+            widget.grid(row=row, column=column + 1, sticky="w", padx=6, pady=1)
         ttk.Checkbutton(left, text="Surface radiation", variable=self.radiation).grid(
-            row=len(rows), column=1, sticky="w", padx=6)
+            row=6, column=3, sticky="w", padx=6)
         buttons = ttk.Frame(left)
-        buttons.grid(row=len(rows) + 1, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        buttons.grid(row=7, column=0, columnspan=2, sticky="w", pady=(6, 0))
         app.button(buttons, "Run airflow", self.run).pack(side="left", ipadx=8, ipady=3)
         app.button(buttons, "Stop", self.stop).pack(side="left", padx=6, ipady=3)
         self.state_text = ttk.Label(left, text="", foreground=theme.ACCENT)
-        self.state_text.grid(row=len(rows) + 2, column=0, columnspan=2, sticky="w")
+        self.state_text.grid(row=8, column=0, columnspan=2, sticky="w")
 
         right = ttk.Frame(self)
         right.pack(side="left", fill="both", expand=True, padx=(12, 0))
@@ -125,13 +156,27 @@ class AirflowPanel(ttk.LabelFrame):
         package = app.package if self.source.get() == PACKAGE else None
         cell = self._number(self.cell, "Air cell", auto=True)
         cooling = self.cooling.get()
+        cell = auto_cell(project) if cell is None else cell * MM
         options = dict(
-            max_cell=auto_cell(project) if cell is None else cell * MM,
-            turbulence="laminar" if self.turbulence.get() == "Laminar" else "zero-equation",
+            max_cell=cell,
+            turbulence={"Laminar": "laminar", "k-epsilon": "k-epsilon"}.get(self.turbulence.get(), "zero-equation"),
+            scheme="second" if self.accuracy.get() == "Second order" else "hybrid",
             radiation=self.radiation.get(),
             max_iter=int(self._number(self.iterations, "Most iterations")),
         )
-        if cooling == FORCED:
+        duration = float(self.duration.get() or 0)
+        if duration > 0:
+            options.update(t_end=duration, dt=min(self._number(self.time_step, "Time step"), duration))
+        project.objects = [o for o in project.objects if o.name not in _ADDED]
+        project.fans = [f for f in project.fans if f.name not in _ADDED]
+        if cooling in (VENTED, FANNED):
+            curve = None
+            if cooling == FANNED:
+                curve = FanCurve(p0=self._number(self.fan_pressure, "Fan pressure"),
+                                 qmax=self._number(self.fan_flow, "Fan flow") * 1e-3)
+            add_vents(project, cell, self._number(self.vent, "Vent area"), curve)
+            options.update(sides={}, outside_h=10.0)
+        elif cooling == FORCED:
             speed = self._number(self.speed, "Air speed")
             options["sides"] = {"-x": ("inlet", speed), "+x": "open", "-y": "symmetry", "+y": "symmetry",
                                 "-z": "symmetry", "+z": "symmetry"}
@@ -162,6 +207,14 @@ class AirflowPanel(ttk.LabelFrame):
                 head = table.split("\n\n")[0]
                 junction = jedec._junction_c(project, package)[0]
                 table = f"{head}\n\nJUNCTION TEMPERATURE  {junction:.1f} C\n\n{app.part_table(result)}"
+            if result.times is not None:
+                hot = max(result.object_mean_history, key=lambda n: result.object_mean_history[n][-1])
+                trace = result.object_mean_history[hot]
+                pick = np.unique(np.linspace(0, len(trace) - 1, 15).astype(int))
+                table += f"\n\nTransient, mean of {hot}\n  time (s)     C\n" + "\n".join(
+                    f"{result.times[i]:10.4g} {trace[i] - 273.15:7.2f}" for i in pick)
+            if result.fan_flow_m3s is not None:
+                table += f"\n\nFan: {result.fan_flow_m3s * 1e3:.3g} litre/s at {result.fan_pressure_pa:.3g} Pa"
             app._report(f"{cooling}\n{stopped}{table}\n\n{NOTE}")
             self.state_text.configure(text=("Converged" if result.converged else "NOT converged")
                                       + f" after {result.iterations} iterations")
@@ -179,7 +232,8 @@ class AirflowPanel(ttk.LabelFrame):
     def _watch(self):
         history = list(self.history)
         if history:
-            self.state_text.configure(text=f"Iteration {history[-1][0]}")
+            if self.running:  # leave the final verdict in place
+                self.state_text.configure(text=f"Iteration {history[-1][0]}")
             self._draw(history)
         if self.running:
             self.after(700, self._watch)

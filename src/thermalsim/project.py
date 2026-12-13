@@ -241,6 +241,9 @@ class Project:
         dirichlet_sides: dict[str, float] | None = None,
         progress=None,
         stop=None,
+        scheme: str = "hybrid",
+        dt: float | None = None,
+        t_end: float | None = None,
     ) -> SolveResult:
         """Solve airflow and temperatures together (CFD) inside the cabinet.
 
@@ -281,6 +284,9 @@ class Project:
             tol=tol,
             progress=progress,
             stop=stop,
+            scheme=scheme,
+            dt=dt,
+            t_end=t_end,
         )
         return self.result
 

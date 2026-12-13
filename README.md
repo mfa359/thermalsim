@@ -15,7 +15,7 @@ Python library.
 | 1. Package | Pick a template and size preset, edit dimensions, dies and power. See it as a drawing or in 3D. |
 | 2. Materials | Search the library, or add your own material. |
 | 3. Analyse | Temperature map, JEDEC metrics, or transient Zth. |
-| Airflow (CFD), on the Analyse tab | Solve air and solids together: natural convection, forced air or a sealed box, with a live convergence plot and Stop. |
+| Airflow (CFD), on the Analyse tab | Solve air and solids together: natural convection, forced air, sealed or vented box, box with a fan; steady or transient; live convergence plot and Stop. |
 | 4. Results | Heat map (cut plane, isotherms, arrows, pointer readout; air speed and pressure after CFD) and rotatable 3D with streamlines. |
 | 2D designer | Draw a cross-section, or take one from a package, and solve it in seconds. |
 | CAD / board import | STEP, IGES, BREP, STL, OBJ, PLY, OFF, glTF, 3MF, or an IDF or KiCad board. |
@@ -78,19 +78,20 @@ The normal analyses compute heat conduction in the solids, with cooling to air
 from standard convection and radiation formulas. **Airflow (CFD)** computes the
 air as well.
 
-- CFD is steady, with laminar or mixing-length turbulence, first-order
-  differencing and no wall functions. There is no k-epsilon model or
-  non-uniform body-fitted mesh, so it is well short of Icepak.
+- CFD is steady or transient, with laminar, mixing-length or k-epsilon
+  turbulence, first- or second-order differencing, and wall functions with
+  k-epsilon only. There is no non-uniform body-fitted mesh, so it is well short of Icepak.
+- k-epsilon is meant for forced flow; it may not converge in natural convection.
 - CFD is checked against channel flow and heated-cavity benchmarks, not against
   measured electronics. On the default QFN it gave a junction temperature close
   to the correlation model (48 vs 46 C). On the default FCBGA it ran much hotter
-  (144 vs 116 C), and refining the air mesh did not close the gap. Which is
+  (145 vs 116 C), and refining the air mesh did not close the gap. Which is
   nearer the truth is not known.
 - **Not validated** against measurements, Icepak or published package data. The
   tests check the solver against hand-calculable cases and energy balance.
 - Solder balls, bumps and laminates are replaced by equivalent layers.
 - KiCad boards get one average copper coverage per layer, a rectangular outline,
-  no heat conduction through vias, and 1 mm tall parts.
+  vias counted only under parts, and 1 mm tall parts.
 - Material values are typical handbook figures, not Ansys Granta data.
 - theta-JC assumes a perfect cold surface.
 - Curved CAD surfaces become stair steps on the grid.

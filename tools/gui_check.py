@@ -151,6 +151,20 @@ def main():
     pump()
     print("cfd on package:", app.project.result.converged, app.airflow.state_text.cget("text"))
     shot("12_cfd_package_forced")
+    # CFD: transient, fan box, k-epsilon
+    from thermalsim.flowpanel import FANNED
+
+    app.airflow.cooling.set(FANNED)
+    app.airflow.turbulence.set("k-epsilon")
+    app.airflow.accuracy.set("Second order")
+    app.airflow.duration.set("20")
+    app.guarded(app.airflow.run)
+    pump()
+    print("cfd fan transient:", app.project.result.converged, app.project.result.times[-1])
+    app.tabs.select(2)
+    shot("13_cfd_controls")
+    app.tabs.select(3)
+    shot("14_cfd_fan_transient")
     # 2D: build from a package, solve, then save everything and reopen it
     app.library.selection_set("FCBGA")
     pump(0.4)

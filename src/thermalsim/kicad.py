@@ -3,20 +3,23 @@
 The board becomes a PCB with one average copper coverage per layer, taken from
 the tracks, zones, pads and vias in the file. Each footprint becomes a block the
 size of its courtyard (or its pads). Not kept: where the copper is within a
-layer, heat carried through the board by vias, cut-outs and non-rectangular
-outlines. KiCad files hold no part heights or powers.
+layer, cut-outs and non-rectangular outlines. Vias and plated holes under a part
+raise the through-board conductivity there; vias elsewhere are not counted.
+KiCad files hold no part heights or powers.
 
 The file reader is from fem-pcb-sim, see thirdparty/fempcb.
 """
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 import numpy as np
 
 from thermalsim.idf import IdfReport
-from thermalsim.objects import PCB, Component, CopperLayer
+from thermalsim.materials import pcb_conductivity
+from thermalsim.objects import PCB, Block, Component, CopperLayer
 from thermalsim.project import Project
 from thermalsim.thirdparty.fempcb.kicad import read_kicad
 from thermalsim.thirdparty.fempcb.raster import Grid, raster_layer, raster_outline
@@ -53,8 +56,9 @@ def import_kicad(
     )
     if layout.outline and (len(layout.outline) > 1 or board.mean() < 0.98):
         report.notes.append("The board is modelled as its bounding rectangle")
-    if layout.vias:
-        report.notes.append(f"Heat conducted through the board by {len(layout.vias)} vias is not modelled")
+    plating, copper_k = 25e-6, 385.0
+    holes = [(v.x, v.y, v.drill) for v in layout.vias] + [(p.x, p.y, p.drill) for p in layout.pads]
+    holes = [(x - left, y - bottom, np.pi * max(d - plating, plating) * plating) for x, y, d in holes if d > 0]
 
     # Part edges are rounded to this step, which keeps the mesh small on a busy board.
     step = max(width, depth) / 100
@@ -101,4 +105,21 @@ def import_kicad(
         project.add(Component(name, (margin + x0, margin + y0, z), (dx, dy, part_height),
                               material, board="board"))
         report.imported.append(name)
+
+    fr4 = project.materials["fr4"]
+    kx, ky, kz = pcb_conductivity(thickness, fr4.conductivity(), copper_k,
+                                  tuple((layer.coverage, layer.thickness) for layer in copper))
+    fields = 0
+    for reference, x0, y0, dx, dy, _side in parts:
+        plated = sum(a for x, y, a in holes if x0 <= x <= x0 + dx and y0 <= y <= y0 + dy)
+        fraction = min(plated / (dx * dy), 0.5)
+        if fraction < 0.001:
+            continue
+        name = f"vias_{reference}"
+        project.materials[name] = dataclasses.replace(
+            fr4, name=name, k=(kx, ky, (1 - fraction) * kz + fraction * copper_k))
+        project.add(Block(name, (margin + x0, margin + y0, z_board), (dx, dy, thickness), name, priority=25))
+        fields += 1
+    if holes:
+        report.notes.append(f"Vias and plated holes are counted under parts only ({fields} areas)")
     return project, report

@@ -49,6 +49,11 @@ def save_session(path: str | Path, state: dict, project=None) -> None:
                 flow = project.result
                 document["flow"] = {"history": flow.history, "max_speed": flow.max_speed,
                                     "air_out_w": flow.air_out_w}
+                if flow.times is not None:
+                    document["flow"].update(
+                        times=flow.times.tolist(),
+                        object_mean_history={k: v.tolist() for k, v in flow.object_mean_history.items()},
+                        junction_history={k: v.tolist() for k, v in flow.junction_history.items()})
                 arrays.update(velocity=flow.velocity, pressure_field=flow.pressure_field)
             for name in _ARRAYS[1:]:
                 value = getattr(project.mesh, name, None)
@@ -84,6 +89,11 @@ def load_session(path: str | Path) -> tuple[dict, object | None]:
             data = dict(document["result"])
             data["objects"] = {k: ObjectTemperature(**v) for k, v in data["objects"].items()}
             if "flow" in document:
+                extra = document["flow"]
+                if "times" in extra:
+                    extra["times"] = np.array(extra["times"])
+                    for key in ("object_mean_history", "junction_history"):
+                        extra[key] = {k: np.array(v) for k, v in extra[key].items()}
                 project.result = FlowResult(temperature=arrays["temperature"], velocity=arrays["velocity"],
                                             pressure_field=arrays["pressure_field"], **document["flow"], **data)
             else:

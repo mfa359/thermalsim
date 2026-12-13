@@ -2,7 +2,8 @@
 
 Steady incompressible Navier-Stokes with Boussinesq buoyancy, solved by SIMPLE
 on a staggered grid with hybrid differencing. Turbulence is laminar or the
-algebraic zero-equation (mixing length) model. Radiation is exchanged between
+algebraic zero-equation (mixing length) model or standard k-epsilon with
+wall functions. Radiation is exchanged between
 surfaces through one mean radiant temperature. Solids conduct in the same
 energy equation.
 
@@ -13,8 +14,9 @@ Domain sides are "-x", "+x", "-y", "+y", "-z", "+z", each one of
   ("inlet", speed)   air blown in at speed m/s
 Opening objects cut a vent through a wall side.
 
-First-order differencing smears sharp gradients, and there are no wall
-functions, so refine the mesh and compare before trusting a number.
+scheme="second" adds a van Leer correction to first-order upwinding; the default
+hybrid scheme is more robust and smears sharp gradients. dt and t_end give a
+time-accurate run (backward Euler).
 """
 
 from __future__ import annotations
@@ -148,7 +150,27 @@ class _Flow:
         return out
 
 
-def _momentum(flow: _Flow, a, mu, pressure, buoyancy, rho, relax, false_dt):
+def _correction(phi, flux, axis):
+    """Second-order (van Leer) face value minus the upwind one, on the interior faces along axis.
+
+    flux is positive towards increasing index and has one entry fewer than phi along axis.
+    """
+    phi, flux = np.moveaxis(phi, axis, 0), np.moveaxis(flux, axis, 0)
+    step = np.diff(phi, axis=0)
+    pad = np.zeros((1, *step.shape[1:]))
+    behind = np.concatenate([pad, step[:-1]])
+    ahead = -np.concatenate([step[1:], pad])
+
+    def limit(a, b):
+        product = a * b
+        return np.where(product > 0, product / np.where(product > 0, a + b, 1.0), 0.0)
+
+    value = np.where(flux >= 0, limit(behind, step), limit(ahead, -step))
+    return np.moveaxis(value, 0, axis)
+
+
+def _momentum(flow: _Flow, a, mu, pressure, buoyancy, rho, relax, false_dt, second=False,
+              mu_wall=None, dt=None, u_old=None):
     """Assemble one velocity component. Returns matrix, rhs, ids and the SIMPLE d coefficient."""
     others = [i for i in range(3) if i != a]
     kind, u = flow.kind[a], flow.u[a]
@@ -161,6 +183,10 @@ def _momentum(flow: _Flow, a, mu, pressure, buoyancy, rho, relax, false_dt):
     mu_cell = flow.turned(mu, a)
     padded = np.pad(mu_cell, ((1, 1), (0, 0), (0, 0)), mode="edge")
     mu_face = 0.5 * (padded[:-1] + padded[1:])
+    wall_face = mu_face
+    if mu_wall is not None:
+        padded = np.pad(flow.turned(mu_wall, a), ((1, 1), (0, 0), (0, 0)), mode="edge")
+        wall_face = 0.5 * (padded[:-1] + padded[1:])
 
     solved = (kind == _INTERIOR) | (kind == _OPEN_LOW) | (kind == _OPEN_HIGH)
     ids = np.full(kind.shape, -1)
@@ -184,7 +210,10 @@ def _momentum(flow: _Flow, a, mu, pressure, buoyancy, rho, relax, false_dt):
     def add(out_flux, diffusion, shift_axis, shift, mask):
         nonlocal net
         net = net + out_flux
-        coefficient = np.maximum(np.maximum(-out_flux, diffusion - out_flux / 2.0), 0.0)
+        if second:
+            coefficient = diffusion + np.maximum(-out_flux, 0.0)
+        else:
+            coefficient = np.maximum(np.maximum(-out_flux, diffusion - out_flux / 2.0), 0.0)
         link(np.where(mask, coefficient, 0.0), shift_axis, shift)
 
     # Along the velocity direction: control-volume faces sit at cell centres.
@@ -203,6 +232,21 @@ def _momentum(flow: _Flow, a, mu, pressure, buoyancy, rho, relax, false_dt):
     add(west, d_west, 0, -1, index > 0)
     add(east, d_east, 0, 1, index < na)
 
+    extra = np.zeros(kind.shape)  # deferred second-order correction
+
+    def correct(flux, axis):
+        nonlocal extra
+        low = [slice(None)] * 3
+        high = [slice(None)] * 3
+        low[axis], high[axis] = slice(None, -1), slice(1, None)
+        low, high = tuple(low), tuple(high)
+        carried = flux * _correction(u, flux, axis) * (solved[low] & solved[high])
+        extra[low] -= carried
+        extra[high] += carried
+
+    if second:
+        correct(rho * mean * area, 0)
+
     # Across: flux is the transverse velocity averaged over the two half cells.
     for position, t in ((1, others[0]), (2, others[1])):
         v = flow.u[t]  # stored with t first, then the other two in x,y,z order
@@ -214,20 +258,25 @@ def _momentum(flow: _Flow, a, mu, pressure, buoyancy, rho, relax, false_dt):
         through[1:] += half
         other_width = dc if position == 1 else db
         through = rho * through * (other_width[None, None, :] if position == 1 else other_width[None, :, None])
-        dt = db if position == 1 else dc
+        if second:
+            inner = [slice(None)] * 3
+            inner[position] = slice(1, -1)
+            correct(through[tuple(inner)], position)
+        width = db if position == 1 else dc
         shape = [1, 1, 1]
         shape[position] = -1
-        j = np.arange(len(dt)).reshape(shape)
+        j = np.arange(len(width)).reshape(shape)
         cross = length.reshape(-1, 1, 1) * (dc[None, None, :] if position == 1 else db[None, :, None])
         for shift in (-1, 1):
-            flux = np.take(through, np.arange(len(dt)) + (1 if shift > 0 else 0), axis=position) * shift
+            flux = np.take(through, np.arange(len(width)) + (1 if shift > 0 else 0), axis=position) * shift
             window = [slice(1, -1)] * 3
             window[position] = slice(2, None) if shift > 0 else slice(None, -2)
             neighbour = kp[tuple(window)]
-            edge = j == (len(dt) - 1 if shift > 0 else 0)
-            spacing = 0.5 * (dt + np.roll(dt, -shift))
-            full = mu_face * cross / spacing.reshape(shape)
-            half_cell = mu_face * cross / (dt / 2.0).reshape(shape)
+            edge = j == (len(width) - 1 if shift > 0 else 0)
+            spacing = 0.5 * (width + np.roll(width, -shift))
+            # Both cells sharing a face must use the same viscosity on it, or momentum is not conserved.
+            full = 0.5 * (mu_face + np.roll(mu_face, -shift, axis=position)) * cross / spacing.reshape(shape)
+            half_cell = wall_face * cross / (width / 2.0).reshape(shape)
             diffusion = np.where(neighbour == _WALL, half_cell, full)
             side = flow.side_kind(t, shift > 0)
             no_slip = side in ("wall", "inlet")
@@ -236,7 +285,7 @@ def _momentum(flow: _Flow, a, mu, pressure, buoyancy, rho, relax, false_dt):
             add(flux, diffusion, position, shift, ~edge | no_slip)
 
     diagonal = sum(c for c, _i, _v in links) + np.maximum(net, 0.0)
-    rhs = np.maximum(-net, 0.0) * u
+    rhs = np.maximum(-net, 0.0) * u + extra
 
     cell_p = flow.turned(pressure, a)
     pp = np.pad(cell_p, ((1, 1), (0, 0), (0, 0)))
@@ -273,6 +322,10 @@ def _momentum(flow: _Flow, a, mu, pressure, buoyancy, rho, relax, false_dt):
         inertia = rho * length[:, None, None] * area / false_dt
         diagonal = diagonal + inertia
         rhs = rhs + inertia * u
+    if dt:
+        inertia = rho * length[:, None, None] * area / dt
+        diagonal = diagonal + inertia
+        rhs = rhs + inertia * u_old
     diagonal = np.maximum(diagonal, 1e-20)
     relaxed = diagonal / relax
     rhs = rhs + (relaxed - diagonal) * u
@@ -359,6 +412,86 @@ def _pressure_correction(flow: _Flow, d, rho, cache):
     return correction, imbalance
 
 
+def _k_epsilon(flow, state, rho, mu_air, strain2, distance, at_wall, inlet, relax=0.5):
+    """One pass of the standard k-epsilon equations. Returns eddy and wall viscosity."""
+    cmu, c1, c2, kappa, e = 0.09, 1.44, 1.92, 0.41, 9.8
+    k, eps = state["k"], state["eps"]
+    mu_t = np.minimum(rho * cmu * k**2 / eps, 1e4 * mu_air)
+    nu = mu_air / rho
+    # Scalable wall function: never read y+ below the edge of the log layer, or turbulence can die out.
+    y_plus = np.maximum(cmu**0.25 * np.sqrt(k) * distance / nu, 11.2)
+    logged = at_wall
+    mu_wall = np.where(logged, np.maximum(mu_air * y_plus * kappa / np.log(e * y_plus), mu_air), mu_air)
+    production = mu_t * strain2
+    speed = np.sqrt(np.sum(flow.cell_velocity()**2, axis=0))
+    wall_eps = cmu**0.75 * k**1.5 / (kappa * distance)
+    shear = mu_wall * speed / distance
+    production = np.where(logged, shear**2 / (rho * kappa * cmu**0.25 * np.sqrt(k) * distance), production)
+    for name, sigma in (("k", 1.0), ("eps", 1.3)):
+        phi = state[name]
+        if name == "k":
+            source, sink, fixed, value = production, rho * eps / k, np.zeros(flow.n, bool), phi
+        else:
+            source, sink = c1 * eps / k * production, c2 * rho * eps / k
+            fixed, value = at_wall, wall_eps
+        solved = _scalar(flow, rho, mu_air + mu_t / sigma, source, sink, phi, inlet[name], fixed, value)
+        state[name] = np.where(flow.fluid, np.maximum(relax * solved + (1 - relax) * phi, 1e-10), phi)
+    mu_t = np.minimum(rho * cmu * state["k"]**2 / state["eps"], 1e4 * mu_air)
+    return np.where(flow.fluid, mu_t, 0.0), mu_wall
+
+
+def _scalar(flow, rho, gamma, source, sink, previous, inflow, fixed, value):
+    """Upwind transport of a turbulence quantity through the air, with no flux into solids."""
+    index = np.arange(flow.fluid.size).reshape(flow.n)
+    diagonal = (sink * flow.volume).astype(float)
+    rhs = source * flow.volume
+    rows, cols, data = [], [], []
+    for a in range(3):
+        others = [i for i in range(3) if i != a]
+        area = np.outer(flow.widths[others[0]], flow.widths[others[1]])
+        width = flow.widths[a][:, None, None]
+        cells, gas = np.moveaxis(index, a, 0), np.moveaxis(flow.fluid, a, 0)
+        g = np.moveaxis(gamma, a, 0)
+        open_link = gas[:-1] & gas[1:]
+        d = np.where(open_link, area * 0.5 * (g[:-1] + g[1:]) / (0.5 * (width[:-1] + width[1:])), 0.0)
+        f = np.where(open_link, rho * flow.u[a][1:-1] * area, 0.0)
+        left, right = cells[:-1][open_link], cells[1:][open_link]
+        ahead, behind = (d + np.maximum(-f, 0.0))[open_link], (d + np.maximum(f, 0.0))[open_link]
+        rows += [left, right]
+        cols += [right, left]
+        data += [-ahead, -behind]
+        np.add.at(diagonal.reshape(-1), left, ahead)
+        np.add.at(diagonal.reshape(-1), right, behind)
+        for face, layer, sign in ((0, 0, -1.0), (-1, -1, 1.0)):
+            kind = flow.kind[a][face]
+            through = (kind == _INLET) | (kind == _OPEN_LOW) | (kind == _OPEN_HIGH)
+            if through.any():
+                entering = np.maximum(-sign * rho * flow.u[a][face] * area, 0.0)[through]
+                which = cells[layer][through]
+                np.add.at(diagonal.reshape(-1), which, entering)
+                np.add.at(rhs.reshape(-1), which, entering * inflow)
+    diagonal, rhs = diagonal.ravel(), rhs.ravel()
+    held = (fixed | ~flow.fluid).ravel()
+    target = np.where(flow.fluid, value, previous).ravel()
+    big = 1e10 * np.maximum(diagonal[held], 1e-6)
+    diagonal[held] += big
+    rhs[held] += big * target[held]
+    every = np.arange(diagonal.size)
+    matrix = coo_matrix((np.concatenate([np.maximum(diagonal, 1e-30), *data]),
+                         (np.concatenate([every, *rows]), np.concatenate([every, *cols]))),
+                        shape=(every.size, every.size)).tocsr()
+    guess = np.where(held, target, previous.ravel())  # held cells start right, so they do not swamp the residual
+    return _solve_momentum(matrix, rhs, guess)[0].reshape(flow.n)
+
+
+def _strain_squared(flow):
+    velocity = flow.cell_velocity()
+    gradient = np.array([[np.gradient(velocity[i], flow.centres[j], axis=j) if flow.n[j] > 1
+                          else np.zeros(flow.n) for j in range(3)] for i in range(3)])
+    strain = 0.5 * (gradient + gradient.transpose(1, 0, 2, 3, 4))
+    return 2.0 * np.sum(strain**2, axis=(0, 1))
+
+
 def _wall_distance(flow: _Flow):
     """Distance from each air cell to the nearest no-slip surface."""
     points = []
@@ -383,11 +516,7 @@ def _wall_distance(flow: _Flow):
 
 
 def _eddy_viscosity(flow: _Flow, mixing_length):
-    velocity = flow.cell_velocity()
-    gradient = np.array([[np.gradient(velocity[i], flow.centres[j], axis=j) if flow.n[j] > 1
-                          else np.zeros(flow.n) for j in range(3)] for i in range(3)])
-    strain = 0.5 * (gradient + gradient.transpose(1, 0, 2, 3, 4))
-    return np.where(flow.fluid, mixing_length**2 * np.sqrt(2.0 * np.sum(strain**2, axis=(0, 1))), 0.0)
+    return np.where(flow.fluid, mixing_length**2 * np.sqrt(_strain_squared(flow)), 0.0)
 
 
 class _Diverged(RuntimeError):
@@ -420,12 +549,19 @@ def _simple(
     fans=(), openings=(), components=(), turbulence: str = "zero-equation", radiation: bool = True,
     outside_h: float = 0.0, side_temperature: dict | None = None, sinks=(), max_iter: int = 600,
     tol: float = 1e-3, relax_u: float = 0.8, relax_p: float = 0.2, false_dt: float | None = None,
-    progress=None, stop=None,
+    progress=None, stop=None, scheme: str = "hybrid", dt: float | None = None, t_end: float | None = None,
+    inner: int = 30,
 ) -> FlowResult:
     """SIMPLE iterations. progress(iteration, continuity, dT) is called each pass;
-    stop() returning True ends early with converged False."""
-    if turbulence not in ("laminar", "zero-equation"):
-        raise ValueError("turbulence must be 'laminar' or 'zero-equation'")
+    stop() returning True ends early with converged False. With dt and t_end the
+    run is transient: max_iter is ignored and each time step takes up to `inner` passes."""
+    if turbulence not in ("laminar", "zero-equation", "k-epsilon"):
+        raise ValueError("turbulence must be 'laminar', 'zero-equation' or 'k-epsilon'")
+    if scheme not in ("hybrid", "second"):
+        raise ValueError("scheme must be 'hybrid' or 'second'")
+    if (dt is None) != (t_end is None) or (dt is not None and not 0 < dt <= t_end):
+        raise ValueError("A transient run needs 0 < dt <= t_end")
+    second = scheme == "second"
     sides = {**{s: "wall" for s in SIDES}, **sides}
     unknown = set(sides) - set(SIDES)
     if unknown:
@@ -463,6 +599,24 @@ def _simple(
     if turbulence == "zero-equation":
         distance = _wall_distance(flow)
         mixing = np.minimum(0.419 * distance, 0.09 * float(distance[fluid].max()))
+    mu_wall = state = None
+    if turbulence == "k-epsilon":
+        distance = np.maximum(_wall_distance(flow), 1e-6)
+        at_wall = np.zeros(flow.n, bool)
+        for axis in range(3):
+            turned = np.moveaxis(fluid, axis, 0)
+            near = np.zeros(turned.shape, bool)
+            near[1:] |= ~turned[:-1]
+            near[:-1] |= ~turned[1:]
+            for side, layer, high in (("-", 0, False), ("+", -1, True)):
+                near[layer] |= flow.side_kind(axis, high) == "wall"
+            at_wall |= np.moveaxis(near & turned, 0, axis)
+        reference_speed = max(inlet_speed, 0.3)
+        # A direction only one or two cells thick is a symmetry slab, not a duct size.
+        length = 0.07 * min(np.ptp(e) for e in (mesh.x_edges, mesh.y_edges, mesh.z_edges) if len(e) > 3)
+        k0 = 1.5 * (0.05 * reference_speed) ** 2
+        inlet = {"k": k0, "eps": 0.09**0.75 * k0**1.5 / length}
+        state = {name: np.full(flow.n, value) for name, value in inlet.items()}
     # A starting guess for the through-flow speeds convergence.
     for a in range(3):
         for high, sign in ((False, 1.0), (True, -1.0)):
@@ -475,13 +629,25 @@ def _simple(
     energy_cache: dict = {}
     history: list = []
     converged = False
+    turbulent_change = 1.0
     reference = 0.0
     out = dict(air=0.0, fixed=0.0)
     junction_values: dict = {}
 
-    for iteration in range(1, max_iter + 1):
+    steps = int(round(t_end / dt)) if dt else 0
+    step = 1
+    taken = 0
+    u_old = [u.copy() for u in flow.u] if dt else None
+    theta_old = theta.copy() if dt else None
+    times, means, peaks = [0.0], {s.name: [ambient] for s in mesh.sources}, {j.name: [ambient] for j in junctions}
+
+    for iteration in range(1, (steps * inner if dt else max_iter) + 1):
         if stop is not None and stop():
             break
+        if state is not None and iteration > 3:
+            nu_new, mu_wall = _k_epsilon(flow, state, rho, mu_air, _strain_squared(flow), distance, at_wall, inlet)
+            turbulent_change = float(np.max(np.abs(nu_new / rho - nu_t))) / max(float(nu_t.max()), mu_air / rho)
+            nu_t = nu_new / rho
         if mixing is not None and iteration > 3:
             nu_t = 0.5 * nu_t + 0.5 * _eddy_viscosity(flow, mixing)
         mu = np.where(fluid, mu_air + rho * nu_t, mu_air)
@@ -491,7 +657,8 @@ def _simple(
         updates = []
         unbalanced = scale_u = 0.0
         for a in range(3):
-            matrix, b, ids, coefficient = _momentum(flow, a, mu, p, buoyancy, rho, relax_u, false_dt)
+            matrix, b, ids, coefficient = _momentum(flow, a, mu, p, buoyancy, rho, relax_u, false_dt, second,
+                                                    mu_wall, dt, u_old[a] if dt else None)
             d.append(coefficient)
             if matrix is None:
                 updates.append(None)
@@ -531,7 +698,8 @@ def _simple(
 
         theta_new, junction_values, out = _energy(
             flow, conductivity, junctions, cell_of_dof, rho, cp, air, nu_t, theta, ambient,
-            radiation, outside_h, side_temperature or {}, sinks, energy_cache)
+            radiation, outside_h, side_temperature or {}, sinks, energy_cache, second,
+            None if mu_wall is None else (mu_wall, at_wall, mu_air), (dt, theta_old) if dt else None)
         delta = float(np.max(np.abs(theta_new - theta)))
         theta = theta_new
         buoyancy = np.where(fluid, buoyancy + 0.5 * (theta - buoyancy), 0.0)
@@ -543,8 +711,27 @@ def _simple(
         heat_out = out["air"] + out["fixed"]
         # Boundaries held at a temperature can pass heat with no source inside.
         scale = max(abs(power_total), out["through"], 1e-12)
-        balance_ok = abs(power_total - heat_out) <= 0.01 * scale
-        if iteration > 8 and continuity < tol and momentum < tol and delta < 0.02 and change < 0.01 * max(speed, 0.01) and balance_ok:
+        balance_ok = abs(power_total - heat_out) <= 0.01 * scale + 1e-9  # rounding noise when unheated
+        settled = state is None or (iteration > 50 and turbulent_change < 0.005)
+        if dt:
+            taken += 1
+            if (taken >= 3 and continuity < tol and delta < 0.01 and change < 0.01 * max(speed, 0.01)) or taken >= inner:
+                times.append(step * dt)
+                for index, source in enumerate(mesh.sources):
+                    mask = mesh.object_id == index
+                    if mask.any():
+                        means[source.name].append(float(np.average(theta[mask], weights=flow.volume[mask])) + ambient)
+                for name in peaks:
+                    peaks[name].append(junction_values[name])
+                if step >= steps:
+                    converged = True
+                    break
+                step, taken = step + 1, 0
+                u_old = [u.copy() for u in flow.u]
+                theta_old = theta.copy()
+                energy_cache["junction_old"] = energy_cache["extra"].copy()
+            continue
+        if iteration > 8 and settled and continuity < tol and momentum < tol and delta < 0.02 and change < 0.01 * max(speed, 0.01) and balance_ok:
             converged = True
             break
         # No progress over the last hundred passes: add inertia, which stops the flow from hunting.
@@ -563,6 +750,12 @@ def _simple(
         enthalpy_w=out["air"], volume_flow_m3s=0.0, velocity=flow.cell_velocity(),
         pressure_field=np.where(fluid, p, np.nan), history=history, air_out_w=out["air"],
     )
+    if dt:
+        result.times = np.array(times)
+        result.object_mean_history = {n: np.array(v) for n, v in means.items() if len(v) == len(times)}
+        result.junction_history = {n: np.array(v) for n, v in peaks.items()}
+        stored = np.where(fluid, rho * cp, mesh.rho * mesh.cp) * flow.volume
+        result.balance_w = power_total - heat_out - float(np.sum(stored * (theta - theta_old)) / dt)
     result.max_speed = float(np.sqrt(np.sum(result.velocity**2, axis=0)).max())
     for fan in flow.fans:
         result.fan_flow_m3s, result.fan_pressure_pa = fan.get("flow", 0.0), fan["dp"]
@@ -571,12 +764,16 @@ def _simple(
 
 
 def _energy(flow, conductivity, junctions, cell_of_dof, rho, cp, air, nu_t, previous, ambient,
-            radiation, outside_h, side_temperature, sinks, cache):
+            radiation, outside_h, side_temperature, sinks, cache, second=False, wall=None, unsteady=None):
     """One linear solve for temperature above ambient in every cell."""
     mesh, fluid = flow.mesh, flow.fluid
     n_cells = fluid.size
     index = np.arange(n_cells).reshape(flow.n)
     k = [np.where(fluid, air.k + rho * cp * nu_t / 0.9, kk) for kk in conductivity]
+    if wall is not None:  # wall function: heat crosses the near-wall layer as momentum does
+        mu_wall, at_wall, mu_air = wall
+        near = air.k * mu_wall / mu_air
+        k = [np.where(at_wall, near, kk) for kk in k]
     radiating = radiation
     node = n_cells + len(junctions)
     total = node + 1
@@ -609,8 +806,14 @@ def _energy(flow, conductivity, junctions, cell_of_dof, rho, cp, air, nu_t, prev
         flux = np.where(gas[:-1] & gas[1:], rho * cp * u[1:-1] * area, 0.0)
         left, right = cells[:-1].ravel(), cells[1:].ravel()
         d, f = conduction.ravel(), flux.ravel()
-        forward = np.maximum(np.maximum(-f, d - f / 2.0), 0.0)  # coefficient of right in left
-        backward = np.maximum(np.maximum(f, d + f / 2.0), 0.0)
+        if second:
+            forward, backward = d + np.maximum(-f, 0.0), d + np.maximum(f, 0.0)
+            carried = f * _correction(np.moveaxis(previous, a, 0), flux, 0).ravel()
+            np.add.at(rhs, left, -carried)
+            np.add.at(rhs, right, carried)
+        else:
+            forward = np.maximum(np.maximum(-f, d - f / 2.0), 0.0)  # coefficient of right in left
+            backward = np.maximum(np.maximum(f, d + f / 2.0), 0.0)
         rows += [left, right]
         cols += [right, left]
         data += [-forward, -backward]
@@ -698,6 +901,11 @@ def _energy(flow, conductivity, junctions, cell_of_dof, rho, cp, air, nu_t, prev
     diagonal[:n_cells] += extra
     rhs[:n_cells] += extra * previous.ravel()
 
+    if unsteady is not None:
+        dt, old = unsteady
+        stored = (np.where(fluid, rho * cp, mesh.rho * mesh.cp) * flow.volume).ravel() / dt
+        diagonal[:n_cells] += stored
+        rhs[:n_cells] += stored * old.ravel()
     diagonal = np.where(np.abs(diagonal) < 1e-20, 1e-20, diagonal)
     every = np.arange(total)
     matrix = coo_matrix((np.concatenate([diagonal, *data]),

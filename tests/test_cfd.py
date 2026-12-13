@@ -7,6 +7,7 @@ from thermalsim.airflow import FanCurve
 from thermalsim.airprops import air_at
 from thermalsim.cfd import solve_flow
 from thermalsim.correlations import G
+from thermalsim.flowpanel import add_vents
 from thermalsim.materials import default_library
 from thermalsim.mesh import build_mesh
 from thermalsim.objects import PCB, Block, Component, CopperLayer, Fan
@@ -123,3 +124,49 @@ def test_flow_results_survive_save_and_export(tmp_path):
 def test_stop_ends_a_run_early():
     result = _box().solve_flow(stop=lambda: True)
     assert not result.converged and result.iterations == 0
+
+
+def test_second_order_scheme_on_the_cavity():
+    air = air_at(ROOM)
+    side = (1e5 * air.nu * air.alpha / (G * 10.0 / ROOM)) ** (1.0 / 3.0)
+    mesh = build_mesh((side, side / 32, side), [], default_library(), max_cell=side / 32 * (1 + 1e-9))
+    result = solve_flow(mesh, ambient=ROOM, turbulence="laminar", radiation=False, tol=1e-4, max_iter=1500,
+                        scheme="second", sides={"-y": "symmetry", "+y": "symmetry"},
+                        side_temperature={"-x": ROOM + 5, "+x": ROOM - 5})
+    assert result.converged
+    nusselt = np.mean(ROOM + 5 - result.temperature[0]) / (side / 64) * side / 10.0
+    assert nusselt == pytest.approx(4.519, rel=0.05)
+
+
+def test_k_epsilon_channel_friction_matches_dean():
+    height, speed = 0.02, 8.0
+    mesh = build_mesh((0.8, height / 16, height), [], default_library(), max_cell=height / 16 * 1.0001)
+    result = solve_flow(mesh, ambient=ROOM, gravity=(0, 0, 0), turbulence="k-epsilon", radiation=False,
+                        sides={"-x": ("inlet", speed), "+x": "open", "-y": "symmetry", "+y": "symmetry"}, max_iter=800)
+    assert result.converged
+    air = air_at(ROOM)
+    x = 0.5 * (mesh.x_edges[1:] + mesh.x_edges[:-1])
+    p = result.pressure_field[:, 0, :].mean(axis=1)
+    i, j = len(x) * 3 // 5, len(x) * 9 // 10
+    dean = 0.073 * (speed * height / air.nu) ** -0.25 * air.rho * speed**2 / height
+    assert (p[i] - p[j]) / (x[j] - x[i]) == pytest.approx(dean, rel=0.15)
+
+
+def test_transient_stores_exactly_the_heat_put_in():
+    project = _box()
+    result = project.solve_flow(sides={}, radiation=False, dt=2.0, t_end=10.0)
+    mesh, air = project.mesh, air_at(ROOM)
+    capacity = np.where(mesh.object_id < 0, air.rho * air.cp, mesh.rho * mesh.cp) * mesh.cell_volume
+    ambient = project.ambient_c + 273.15
+    assert np.sum(capacity * (result.temperature - ambient)) == pytest.approx(2.0 * 10.0, rel=0.02)
+    assert len(result.times) == 6 and np.all(np.diff(result.object_mean_history["chip"]) > 0)
+
+
+@pytest.mark.parametrize("curve", [None, FanCurve(p0=20, qmax=0.002)])
+def test_vented_and_fanned_box_from_the_app_helper(curve):
+    project = _box().with_air(0.0, 0.0, 0.0)
+    add_vents(project, 0.004, 25.0, curve)
+    result = project.solve_flow(sides={}, outside_h=10.0)
+    assert result.converged and result.air_out_w > 0.1
+    if curve is not None:
+        assert 0 < result.fan_flow_m3s <= curve.qmax

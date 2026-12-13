@@ -27,6 +27,7 @@ def _part(reference, x, y, size, layer="F.Cu"):
 def test_sample_board(tmp_path):
     project, report = import_kicad(SAMPLE)
     board, *parts = project.objects
+    parts = [p for p in parts if not p.name.startswith("vias_")]
     assert board.size == pytest.approx((0.04, 0.02, 0.00158))
     assert sorted(report.imported) == ["J1", "R1"] and not report.skipped
     top, bottom = board.copper
@@ -60,3 +61,20 @@ def test_busy_board_still_meshes(tmp_path):
     project.objects[1].power = 0.1
     result = project.solve()
     assert result.converged and result.power_w == pytest.approx(0.1)
+
+
+def test_vias_under_a_part_cool_it(tmp_path):
+    part = _part("U1", 20, 10, 4)
+    vias = "".join(f'(via (at {19 + i} {9 + j}) (size 0.8) (drill 0.4) (layers "F.Cu" "B.Cu"))'
+                   for i in range(3) for j in range(3))
+
+    def peak(body):
+        project, _ = import_kicad(_board(tmp_path, body))
+        project.objects[1].power = 0.5
+        save_project(project, tmp_path / "v.json")
+        result = load_project(tmp_path / "v.json").solve(dirichlet_sides={"-z": 25.0})
+        return result.objects["U1"].maximum, [o.name for o in project.objects]
+
+    bare, _ = peak(part)
+    cooled, names = peak(part + vias)
+    assert "vias_U1" in names and cooled < bare - 0.5
