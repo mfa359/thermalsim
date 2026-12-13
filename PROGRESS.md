@@ -54,4 +54,8 @@ streamlines.
 - `python` is not on PATH. Use the venv above; `.\setup.ps1` rebuilds it.
 - Snapshot: `.\checkpoint.ps1 <name>`. Git is in `C:\Program Files\Git\cmd`.
 - All tests other than CFD passed (96) before `cfd.py` was added.
-- Project skills and agents are in `.claude/`.
+- Project skills (`.claude/skills/`): `verify-app`, `save-milestone`.
+- Project agents (`.claude/agents/`): `physics-verifier` (written here);
+  `code-architect`, `code-reviewer`, `pr-test-analyzer` (unchanged from
+  github.com/anthropics/claude-plugins-official, licences alongside).
+- GUI check: `tools/gui_check.py`.
