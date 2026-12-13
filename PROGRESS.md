@@ -36,7 +36,7 @@ Open:
 ## Setting up on another PC
 
 1. Install Git, and Python 3.12 from python.org (keeps the `py` launcher).
-2. `git clone <repository URL>`, then open that folder.
+2. `git clone https://github.com/mfa359/thermalsim.git`, then open that folder.
 3. `powershell -ExecutionPolicy Bypass -File .\setup.ps1`
 4. Check: `& "$env:LOCALAPPDATA\thermalsim\venv\Scripts\python.exe" -m pytest`
 5. When you stop, commit and `git push`; on the other PC, `git pull` first.
