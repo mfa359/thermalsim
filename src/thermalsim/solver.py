@@ -11,8 +11,9 @@ from dataclasses import dataclass
 
 import numpy as np
 from scipy.sparse import coo_matrix, diags
-from scipy.sparse.linalg import cg, spsolve
+from scipy.sparse.linalg import LinearOperator, cg, spsolve
 
+from thermalsim import compute
 from thermalsim.airprops import air_at
 from thermalsim.correlations import (
     h_fin_channel,
@@ -307,9 +308,6 @@ def _assemble(mesh, pairs, junctions, zone, flow, ambient, t_inlet, *, dt, t_old
         cols.append(int(j))
         data.append(float(value))
 
-    for face in mesh.faces:
-        _assemble_face(face, add, rhs, zone, ambient)
-
     for dofs, conductances, reference in mesh.sinks:
         for cell, conductance in zip(dofs, conductances):
             add(cell, cell, conductance)
@@ -331,10 +329,12 @@ def _assemble(mesh, pairs, junctions, zone, flow, ambient, t_inlet, *, dt, t_old
     solid = mesh.dof >= 0
     rhs[: mesh.n_dof] += mesh.power[solid]
 
+    face_rows, face_cols, face_data = _assemble_faces(face_arrays(mesh), rhs, zone, ambient)
+
     left, right, conductance = pairs
-    all_rows = np.concatenate([left, right, left, right, np.array(rows, dtype=int)])
-    all_cols = np.concatenate([left, right, right, left, np.array(cols, dtype=int)])
-    all_data = np.concatenate([conductance, conductance, -conductance, -conductance, np.array(data)])
+    all_rows = np.concatenate([left, right, left, right, np.array(rows, dtype=int), face_rows])
+    all_cols = np.concatenate([left, right, right, left, np.array(cols, dtype=int), face_cols])
+    all_data = np.concatenate([conductance, conductance, -conductance, -conductance, np.array(data), face_data])
     matrix = coo_matrix((all_data, (all_rows, all_cols)), shape=(n, n)).tocsr()
     if dt is not None:
         if t_old is None:
@@ -349,81 +349,104 @@ def _assemble(mesh, pairs, junctions, zone, flow, ambient, t_inlet, *, dt, t_old
     return matrix, rhs
 
 
-def _assemble_face(face: Face, add, rhs: np.ndarray, zone: int | None, ambient: float) -> None:
-    if face.dest == "dirichlet":
-        conductance = face.k_over_half * face.area
-        face.g_used = conductance
-        face.ref_mode = "fixed"
-        face.ref_value = face.tref
-        add(face.dof, face.dof, conductance)
-        rhs[face.dof] += conductance * face.tref
-        return
-    conductance = face.extra_g + (face.h + face.h_rad) * face.area
-    face.g_used = conductance
-    if conductance == 0.0:
-        face.ref_mode = "none"
-        return
-    add(face.dof, face.dof, conductance)
-    if zone is not None and face.dest == "internal":
-        add(face.dof, zone, -conductance)
-        add(zone, face.dof, -conductance)
-        add(zone, zone, conductance)
-        face.ref_mode = "zone"
-        face.ref_value = 0.0
-        return
-    face.ref_mode = "fixed"
-    face.ref_value = ambient
-    rhs[face.dof] += conductance * ambient
+class FaceArrays:
+    """The exposed faces as arrays, so coefficients and assembly run without a Python loop."""
+
+    def __init__(self, mesh: Mesh) -> None:
+        faces = mesh.faces
+        n = len(faces)
+        self.dof = np.fromiter((f.dof for f in faces), int, n)
+        self.area = np.fromiter((f.area for f in faces), float, n)
+        self.k_over_half = np.fromiter((f.k_over_half for f in faces), float, n)
+        self.tref = np.fromiter((f.tref for f in faces), float, n)
+        self.emissivity = np.fromiter((f.emissivity for f in faces), float, n)
+        self.object_id = np.fromiter((f.object_id for f in faces), int, n)
+        self.dirichlet = np.fromiter((f.dest == "dirichlet" for f in faces), bool, n)
+        self.internal = np.fromiter((f.dest == "internal" for f in faces), bool, n)
+        self.heatsink = np.fromiter((f.heatsink for f in faces), bool, n)
+        families = ("vertical", "up", "down")
+        self.family = np.fromiter((families.index(f.family) for f in faces), int, n)
+        self.h = np.zeros(n)
+        self.h_rad = np.zeros(n)
+        self.extra_g = np.zeros(n)
+        self.g_used = np.zeros(n)
+        self.fixed = np.zeros(n, dtype=bool)
+        self.reference = np.zeros(n)
+        self._groups: dict = {}
+
+    def groups(self, air_mode: str) -> list:
+        """(object, family, faces the zone air?, face indices) sharing one convection coefficient."""
+        if air_mode not in self._groups:
+            use = np.where(~self.dirichlet & ~self.heatsink)[0]
+            zone = self.internal[use] & (air_mode == "enclosure")
+            keys = self.object_id[use] * 6 + self.family[use] * 2 + zone
+            order = np.argsort(keys, kind="stable")
+            unique, start = np.unique(keys[order], return_index=True)
+            self._groups[air_mode] = [
+                (int(key // 6), ("vertical", "up", "down")[key % 6 // 2], bool(key % 2), use[chunk])
+                for key, chunk in zip(unique, np.split(order, start[1:]))
+            ]
+        return self._groups[air_mode]
+
+
+def face_arrays(mesh: Mesh) -> FaceArrays:
+    if mesh.arrays is None:
+        mesh.arrays = FaceArrays(mesh)
+    return mesh.arrays
+
+
+def _assemble_faces(faces: FaceArrays, rhs: np.ndarray, zone: int | None, ambient: float):
+    """Matrix triplets for every exposed face; adds their fixed-temperature terms to rhs."""
+    g = np.where(faces.dirichlet, faces.k_over_half * faces.area,
+                 faces.extra_g + (faces.h + faces.h_rad) * faces.area)
+    to_zone = (faces.internal & (g != 0)) if zone is not None else np.zeros(g.shape, dtype=bool)
+    faces.g_used = g
+    faces.fixed = faces.dirichlet | (~to_zone & (g != 0))
+    faces.reference = np.where(faces.dirichlet, faces.tref, ambient)
+    np.add.at(rhs, faces.dof[faces.fixed], (g * faces.reference)[faces.fixed])
+    dof, gz = faces.dof[to_zone], g[to_zone]
+    zones = np.full(dof.size, -1 if zone is None else zone)
+    return (np.concatenate([faces.dof, dof, zones, zones]),
+            np.concatenate([faces.dof, zones, dof, zones]),
+            np.concatenate([g, -gz, -gz, gz]))
 
 
 def _apply_face_coefficients(
     mesh, temperature, t_zone, flow, ambient, pressure, air_mode, fixed_h, radiation
 ) -> None:
-    groups: dict[tuple, list[Face]] = {}
-    for face in mesh.faces:
-        if face.dest == "dirichlet" or face.heatsink:
-            continue
-        destination = "ambient"
-        if air_mode == "enclosure" and face.dest == "internal":
-            destination = "zone"
-        groups.setdefault((face.object_id, face.family, destination), []).append(face)
-
-    for (object_id, family, destination), faces in groups.items():
-        areas = np.array([face.area for face in faces])
-        values = np.array([temperature[face.dof] for face in faces])
-        t_surf = float(np.sum(values * areas) / np.sum(areas))
-        t_fluid = ambient if destination == "ambient" else t_zone
+    faces = face_arrays(mesh)
+    surface = temperature[faces.dof]
+    for object_id, family, to_zone, index in faces.groups(air_mode):
+        areas = faces.area[index]
+        t_surf = float(surface[index] @ areas / areas.sum())
+        t_fluid = t_zone if to_zone else ambient
         if fixed_h is None:
             natural, horizontal, along = _lengths(mesh.sources[object_id], mesh.gravity, flow.axis)
             length = natural if family == "vertical" else horizontal
-            coefficient = h_mixed(
-                family, t_surf, t_fluid, length, along, flow.bulk_velocity, pressure
-            )
+            coefficient = h_mixed(family, t_surf, t_fluid, length, along, flow.bulk_velocity, pressure)
         else:
             coefficient = fixed_h
-        for face in faces:
-            face.h = coefficient
-            face.extra_g = 0.0
-            fluid = ambient if destination == "ambient" else t_zone
-            face.h_rad = radiation_coefficient(face.emissivity, temperature[face.dof], fluid) if radiation else 0.0
+        faces.h[index] = coefficient
+        faces.extra_g[index] = 0.0
+        faces.h_rad[index] = (
+            radiation_coefficient(faces.emissivity[index], surface[index], t_fluid) if radiation else 0.0
+        )
 
     _apply_heatsinks(mesh, temperature, t_zone, flow, ambient, pressure, air_mode, radiation)
 
 
 def _apply_heatsinks(mesh, temperature, t_zone, flow, ambient, pressure, air_mode, radiation) -> None:
-    groups: dict[int, list[Face]] = {}
-    for face in mesh.faces:
-        if face.heatsink and face.dest != "dirichlet":
-            groups.setdefault(face.object_id, []).append(face)
-    for object_id, faces in groups.items():
+    faces = face_arrays(mesh)
+    finned = faces.heatsink & ~faces.dirichlet
+    for object_id in np.unique(faces.object_id[finned]):
         heatsink = mesh.sources[object_id]
         if not isinstance(heatsink, Heatsink) or heatsink.fins is None:
             continue
         fins = heatsink.fins
-        areas = np.array([face.area for face in faces])
-        values = np.array([temperature[face.dof] for face in faces])
-        t_surf = float(np.sum(values * areas) / np.sum(areas))
-        internal = air_mode == "enclosure" and faces[0].dest == "internal"
+        index = np.where(finned & (faces.object_id == object_id))[0]
+        areas = faces.area[index]
+        t_surf = float(temperature[faces.dof[index]] @ areas / areas.sum())
+        internal = air_mode == "enclosure" and faces.internal[index[0]]
         t_fluid = t_zone if internal else ambient
         width = heatsink.size[0] if fins.spacing_axis == "x" else heatsink.size[1]
         depth = heatsink.size[1] if fins.spacing_axis == "x" else heatsink.size[0]
@@ -431,18 +454,16 @@ def _apply_heatsinks(mesh, temperature, t_zone, flow, ambient, pressure, air_mod
         flow_area = (fins.n_fins - 1) * gap * fins.height
         velocity = fins.flow_fraction * flow.volume_flow / flow_area if flow.volume_flow > 0 else 0.0
         h_conv = h_fin_channel(gap, fins.height, depth, t_surf, t_fluid, velocity, pressure)
-        emissivity = float(np.mean([face.emissivity for face in faces]))
+        emissivity = float(np.mean(faces.emissivity[index]))
         h_rad = radiation_coefficient(emissivity, t_surf, t_fluid) if radiation else 0.0
         mask = mesh.object_id == object_id
         k_fin = float(np.mean(mesh.kz[mask])) if np.any(mask) else 200.0
         conductance, _eta = heatsink_conductance(
             h_conv + h_rad, k_fin, fins.n_fins, fins.thickness, fins.height, depth, width
         )
-        share = areas / np.sum(areas)
-        for face, portion in zip(faces, share):
-            face.h = 0.0
-            face.h_rad = 0.0
-            face.extra_g = float(conductance * portion)
+        faces.h[index] = 0.0
+        faces.h_rad[index] = 0.0
+        faces.extra_g[index] = conductance * areas / areas.sum()
 
 
 def _sparse_solve(matrix, rhs: np.ndarray, cache: dict | None = None) -> np.ndarray:
@@ -458,14 +479,19 @@ def _sparse_solve(matrix, rhs: np.ndarray, cache: dict | None = None) -> np.ndar
             import pyamg
         except ImportError:
             return spsolve(matrix, rhs)
+        matrix = matrix.tocsr()
+        compute.apply()
+        operator = LinearOperator(matrix.shape, matvec=lambda v: compute.matvec(matrix, v))
         cache = {} if cache is None else cache
         for _attempt in range(2):
             fresh = cache.get("shape") != matrix.shape
             if fresh:
                 hierarchy = pyamg.smoothed_aggregation_solver(
-                    matrix.tocsr(), symmetry="symmetric", strength=("symmetric", {"theta": 0.02}))
-                cache.update(shape=matrix.shape, preconditioner=hierarchy.aspreconditioner(), x=None)
-            solution, info = cg(matrix, rhs, x0=cache["x"], rtol=1e-10, maxiter=200,
+                    matrix, symmetry="symmetric", strength=("symmetric", {"theta": 0.02}))
+                multigrid = compute.Multigrid(hierarchy)
+                cache.update(shape=matrix.shape, x=None,
+                             preconditioner=LinearOperator(matrix.shape, matvec=multigrid.cycle))
+            solution, info = cg(operator, rhs, x0=cache["x"], rtol=1e-10, maxiter=200,
                                 M=cache["preconditioner"])
             if info == 0:
                 cache["x"] = solution
@@ -474,6 +500,7 @@ def _sparse_solve(matrix, rhs: np.ndarray, cache: dict | None = None) -> np.ndar
             if fresh:
                 break
     return spsolve(matrix, rhs)
+
 
 def _solve_linear(matrix, rhs: np.ndarray, cache: dict | None = None) -> np.ndarray:
     diagonal = np.asarray(matrix.diagonal()).ravel()
@@ -510,10 +537,9 @@ def _pack(mesh, temperature, junctions, zone, flow, ambient, iterations, converg
 
 
 def _balance(mesh, temperature, junctions, zone, flow, t_inlet):
-    heat_fixed = 0.0
-    for face in mesh.faces:
-        if face.ref_mode == "fixed" and face.g_used:
-            heat_fixed += face.g_used * (temperature[face.dof] - face.ref_value)
+    faces = face_arrays(mesh)
+    fixed = faces.fixed
+    heat_fixed = float(faces.g_used[fixed] @ (temperature[faces.dof[fixed]] - faces.reference[fixed]))
     for dofs, conductances, reference in mesh.sinks:
         heat_fixed += float(np.sum(conductances * (temperature[dofs] - reference)))
     enthalpy = 0.0

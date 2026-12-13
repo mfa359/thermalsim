@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import csv
 import inspect
+import re
 import threading
 import tkinter as tk
 import traceback
@@ -18,13 +19,14 @@ from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg, NavigationToolb
 from matplotlib.figure import Figure
 from matplotlib.patches import Patch, Rectangle
 
-from thermalsim import catalog, jedec, matlib
+from thermalsim import catalog, compute, jedec, matlib
 from thermalsim.materials import Material
 from thermalsim.packages import MM, Die, power_map_csv
 from thermalsim.plots import plot_slice, save_figure
 from thermalsim.project import Project
 from thermalsim.projectio import load_project, save_project
 
+RESOURCES = ("100%", "90%", "75%", "50%", "25%")
 DIE_FIELDS = ("name", "width", "depth", "thickness", "power", "x", "y", "material")
 LABELS = {"width": "Width (mm)", "depth": "Depth (mm)", "thickness": "Thickness (mm)", "power": "Power (W)",
           "x": "Offset X (mm)", "y": "Offset Y (mm)", "name": "Name", "material": "Material"}
@@ -40,6 +42,22 @@ def _label(name: str) -> str:
     if name == "power":
         return "Power (W)"
     return f"{text} (mm)"
+
+
+LEGEND = {"Effective": "Balls, bumps, substrate", "Solder": "Solder / solder TIM", "User": "Your material"}
+
+
+def part_table(result) -> str:
+    """Hottest temperature per part, with repeated leads and ring pieces merged."""
+    groups: dict[str, list[float]] = {}
+    for name, stats in result.objects.items():
+        short = name.split(".", 1)[-1]
+        short = re.sub(r"^(lead|joint)\d.*", r"\1s", short)
+        short = re.sub(r"^(glue|foot|edge)_.*", r"lid \1" if not short.startswith("edge") else "edge balls", short)
+        short = re.sub(r"\.hot\d+$", " hotspots", short).replace(".active", " junction layer")
+        groups.setdefault(short, []).append(stats.maximum - 273.15)
+    rows = sorted(groups.items(), key=lambda item: -max(item[1]))
+    return "\n".join([f"{'Part':<28}{'Max C':>9}"] + [f"{name:<28}{max(v):9.2f}" for name, v in rows])
 
 
 def _scroll_tree(parent, columns, widths, **options):
@@ -101,7 +119,7 @@ def draw_package(figure: Figure, package) -> None:
     plan.set_ylim(-0.03 * package.depth, 1.03 * package.depth)
     plan.set_aspect("equal")
     plan.set_title("Plan view: dies and hotspots", fontsize=10)
-    figure.legend(handles=[Patch(color=c, label=n) for n, c in used.items()], loc="outside right upper",
+    figure.legend(handles=[Patch(color=c, label=LEGEND.get(n, n)) for n, c in used.items()], loc="outside right upper",
                   fontsize=8, frameon=False)
 
 
@@ -118,17 +136,35 @@ class App(tk.Tk):
         self.metrics: dict[str, float] = {}
         self.zth_data = None
         self.project: Project | None = None
+        self.focus_box = None
         self.bodies = []
         self.status = tk.StringVar(value="Step 1: choose a package on the left, then press Build.")
         self.tabs = ttk.Notebook(self)
         self.tabs.pack(fill="both", expand=True, padx=6, pady=6)
-        ttk.Label(self, textvariable=self.status, anchor="w", relief="sunken").pack(fill="x", side="bottom")
+        footer = ttk.Frame(self)
+        footer.pack(fill="x", side="bottom", padx=6, pady=(0, 4), before=self.tabs)
+        ttk.Label(footer, text="Computer resources").pack(side="left")
+        self.resources = ttk.Combobox(footer, state="readonly", width=6, values=RESOURCES)
+        self.resources.set("75%")
+        self.resources.pack(side="left", padx=4)
+        self.resources.bind("<<ComboboxSelected>>", lambda _e: self.guarded(self.set_resources))
+        self.resource_text = ttk.Label(footer, width=34)
+        self.resource_text.pack(side="left")
+        ttk.Label(footer, textvariable=self.status, anchor="w", relief="sunken").pack(
+            side="left", fill="x", expand=True)
+        self.set_resources()
         self._package_tab()
         self._materials_tab()
         self._analyse_tab()
         self._results_tab()
         self._import_tab()
         self.library.selection_set("FCBGA")
+
+    def set_resources(self):
+        if getattr(self, "busy", False):
+            raise ValueError("Wait for the running simulation before changing resources.")
+        count, cases = compute.set_resources(int(self.resources.get().rstrip("%")))
+        self.resource_text.configure(text=f"{count} of {compute.TOTAL} threads, {cases} cases at once")
 
     # -- shared -----------------------------------------------------------------
     def guarded(self, action):
@@ -470,12 +506,28 @@ class App(tk.Tk):
 
         def done(metrics):
             self.project = metrics["theta_ja"].project
+            self.focus_box = self._package_box(self.project, package)
+            self.zoom.set(True)
             tj = metrics["theta_ja"].junction_c
-            self._report(f"Temperature map: junction {tj:.1f} C at {ambient:g} C ambient, {speed:g} m/s\n\n"
-                         + self.project.result.summary())
+            result = self.project.result
+            self._report(f"Temperature map: {package.kind}, {package.power:g} W\n"
+                         f"Ambient {ambient:g} C, air speed {speed:g} m/s\n\n"
+                         f"JUNCTION TEMPERATURE  {tj:.1f} C\n\n{part_table(result)}\n\n"
+                         f"Energy balance error {result.balance_w:.1g} W, "
+                         f"{'converged' if result.converged else 'NOT CONVERGED'}")
             self._show_slice("y")
 
         self.in_background("Solving the temperature map...", work, done)
+
+    def _package_box(self, project, package):
+        """The region around the package, used to zoom temperature maps."""
+        parts = [o for o in project.objects if o.name.startswith(f"{package.name}.")]
+        low = np.min([o.origin for o in parts], axis=0)
+        high = np.max([np.add(o.origin, o.size) for o in parts], axis=0)
+        margin = 0.35 * max(high[0] - low[0], high[1] - low[1])
+        board_bottom = project.objects[0].origin[2]
+        return ((low[0] - margin, low[1] - margin, board_bottom),
+                (high[0] + margin, high[1] + margin, high[2] + 0.1 * (high[2] - board_bottom)))
 
     def run_metrics(self):
         cell, board, _ambient = self._settings()
@@ -486,11 +538,15 @@ class App(tk.Tk):
 
         def done(values):
             self.metrics = values
+            side = "theta_jc (" + package.case_side + ")"
+            values = {side if name == "theta_jc" else name: value for name, value in values.items()}
+            self.metrics = values
             table = "\n".join(f"  {name:<24}{value:10.2f} K/W" for name, value in values.items())
             self._report(f"{package.kind} {package.width:g} x {package.depth:g} mm, {package.power:g} W, "
                          f"{self.board_kind.get()}\n\n{table}\n\n"
-                         "theta-JC uses an ideal cold surface; convection uses correlations.\n"
-                         "Treat these as design estimates, not measured values.")
+                         "theta-JC uses an ideal cold surface.\n"
+                         "Convection uses correlations.\n"
+                         "These are design estimates, not measurements.")
 
         self.in_background("Running JEDEC cases (several solves)...",
                            lambda: jedec.characterise(package, velocities=speeds, cell=cell, board=board), done)
@@ -534,6 +590,9 @@ class App(tk.Tk):
                   command=lambda _v: self.guarded(self._move_slice)).pack(side="left", fill="x", expand=True)
         self.button(row, "Hottest plane", lambda: self._show_slice(self.axis.get())).pack(side="left", padx=4)
         self.button(row, "Zth curve", self._show_zth).pack(side="left")
+        self.zoom = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row, text="Zoom to package", variable=self.zoom,
+                        command=lambda: self.guarded(lambda: self._show_slice(self.axis.get()))).pack(side="left", padx=4)
         self.result_figure, self.result_canvas = _plot_area(right, toolbar=True)
 
     def _report(self, text):
@@ -546,14 +605,18 @@ class App(tk.Tk):
         if self.project is None or self.project.result is None:
             return
         self.axis.set(axis)
-        plot_slice(self.project, axis, position, figure=self.result_figure)
+        window = self.focus_box if self.zoom.get() else None
+        plot_slice(self.project, axis, position, figure=self.result_figure, window=window)
         self.result_canvas.draw()
 
     def _move_slice(self):
         if self.project is None:
             return
-        length = self.project.size["xyz".index(self.axis.get())]
-        self._show_slice(self.axis.get(), self.position.get() * length)
+        index = "xyz".index(self.axis.get())
+        low, high = 0.0, self.project.size[index]
+        if self.zoom.get() and self.focus_box:
+            low, high = self.focus_box[0][index], self.focus_box[1][index]
+        self._show_slice(self.axis.get(), low + self.position.get() * (high - low))
 
     def _show_zth(self):
         if self.zth_data is None:
@@ -703,6 +766,7 @@ class App(tk.Tk):
         if not library:
             return
         self.project, report = import_idf(board, library, ambient_c=float(self.ambient.get()))
+        self.focus_box = None
         self.bodies = []
         self._fill_objects()
         self.status.set(f"Imported {len(report.imported)} parts, skipped {len(report.skipped)}. "
@@ -711,7 +775,7 @@ class App(tk.Tk):
     def open_json(self):
         path = filedialog.askopenfilename(filetypes=[("Project", "*.json")])
         if path:
-            self.project, self.bodies = load_project(path), []
+            self.project, self.bodies, self.focus_box = load_project(path), [], None
             self._fill_objects()
 
     def _project_from_bodies(self) -> Project:
@@ -745,7 +809,7 @@ class App(tk.Tk):
         options = dict(dirichlet_sides={"-z": project.ambient_c}) if held else {}
 
         def done(_result):
-            self.project = project
+            self.project, self.focus_box = project, None
             self._report(project.result.summary())
             self._show_slice("z")
 
@@ -753,7 +817,10 @@ class App(tk.Tk):
 
 
 def main() -> None:
-    App().mainloop()
+    try:
+        App().mainloop()
+    finally:
+        compute.close_pool()
 
 
 if __name__ == "__main__":

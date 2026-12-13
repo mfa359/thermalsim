@@ -278,7 +278,8 @@ def wire_bond_bga(
     if wire_fraction > 0:
         base, gold = lib[mold], lib["gold"]
         k = base.conductivity()[2] + wire_fraction / 3 * gold.conductivity()[2]
-        mold = package.custom(Material("mold_with_wires", k, base.rho, base.cp, base.emissivity))
+        mold = package.custom(Material("mold_with_wires", k, base.rho, base.cp, base.emissivity,
+                                       category="Encapsulant"))
     package.layer("mold", top, mold_thickness, mold, priority=5)
     package.layer("die_attach", top, die_attach_thickness, die_attach,
                   x=width / 2 + die.x - die.width / 2, y=depth / 2 + die.y - die.depth / 2,
@@ -381,7 +382,7 @@ def interposer_2p5d(
     package.layer("c4_bumps", top, bump_height, package.custom(c4), **inter)
     si = lib["silicon"]
     kz = (1 - tsv_fraction) * si.conductivity()[2] + tsv_fraction * 385.0
-    interposer = Material("interposer", (148.0, 148.0, kz), si.rho, si.cp, si.emissivity)
+    interposer = Material("interposer", (148.0, 148.0, kz), si.rho, si.cp, si.emissivity, category="Die")
     package.layer("interposer", top + bump_height, interposer_thickness, package.custom(interposer), **inter)
     level = top + bump_height + interposer_thickness
     micro = package.custom(bump_layer("microbumps", microbump_diameter, microbump_pitch,

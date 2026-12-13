@@ -22,6 +22,7 @@ import numpy as np
 from scipy.sparse import diags
 from scipy.sparse.linalg import splu
 
+from thermalsim import compute
 from thermalsim.materials import pcb_conductivity
 from thermalsim.objects import PCB, Block, CopperLayer
 from thermalsim.packages import MM, Package
@@ -233,17 +234,28 @@ def zth(package: Package, *, t_end: float = 100.0, t_start: float = 1e-5, points
     return np.array(times), np.array(values)
 
 
+def _case(kind: str, package: Package, velocity: float, board: TestBoard, cell) -> dict[str, float]:
+    """One independent run, returning plain numbers so it can cross processes."""
+    if kind == "ja":
+        return {name: metric.value for name, metric in
+                theta_ja(package, velocity, board=board, cell=cell).items()}
+    if kind == "jb":
+        return {"theta_jb": theta_jb(package, board=board, cell=cell).value}
+    return {"theta_jc": theta_jc(package, cell=cell).value}
+
+
 def characterise(package: Package, *, velocities=(0.0, 1.0, 2.0), cell: float | None = None,
                  board: TestBoard = TestBoard()) -> dict[str, float]:
-    """All steady metrics in K/W."""
+    """All steady metrics in K/W. Runs cases in parallel after compute.set_resources."""
+    cases = [("ja", package, velocity, board, cell) for velocity in velocities]
+    cases += [("jb", package, 0.0, board, cell), ("jc", package, 0.0, board, cell)]
+    results = compute.run_cases(_case, cases)
     out = {}
-    for velocity in velocities:
-        metrics = theta_ja(package, velocity, board=board, cell=cell)
+    for index, (velocity, values) in enumerate(zip(velocities, results)):
         label = "still air" if velocity == 0 else f"{velocity:g} m/s"
-        out[f"theta_ja ({label})"] = metrics["theta_ja"].value
-        if velocity == velocities[0]:
-            out["psi_jt"] = metrics["psi_jt"].value
-            out["psi_jb"] = metrics["psi_jb"].value
-    out["theta_jb"] = theta_jb(package, board=board, cell=cell).value
-    out["theta_jc"] = theta_jc(package, cell=cell).value
+        out[f"theta_ja ({label})"] = values["theta_ja"]
+        if index == 0:
+            out["psi_jt"], out["psi_jb"] = values["psi_jt"], values["psi_jb"]
+    out.update(results[-2])
+    out.update(results[-1])
     return out

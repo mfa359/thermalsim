@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
+
 from thermalsim.airprops import air_at
 
 G = 9.80665
@@ -187,9 +189,8 @@ def h_fin_channel(
 
 def radiation_coefficient(emissivity: float, t_surf: float, t_ref: float) -> float:
     """Linearized h such that q = h (T_surf - T_ref) matches eps*sigma*(T^4 - Tref^4)."""
-    if emissivity <= 0:
-        return 0.0
-    return emissivity * SIGMA * (t_surf**2 + t_ref**2) * (t_surf + t_ref)
+    # Works on single values and on arrays of faces.
+    return np.maximum(emissivity, 0.0) * SIGMA * (t_surf**2 + t_ref**2) * (t_surf + t_ref)
 
 
 def heatsink_conductance(

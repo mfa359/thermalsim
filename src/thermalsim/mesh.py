@@ -62,6 +62,7 @@ class Mesh:
     cell_volume: np.ndarray = field(repr=False)
     sinks: list = field(default_factory=list, repr=False)
     solver_cache: dict = field(default_factory=dict, repr=False)
+    arrays: object = field(default=None, repr=False)  # solver.FaceArrays
 
     @property
     def shape(self) -> tuple[int, int, int]:

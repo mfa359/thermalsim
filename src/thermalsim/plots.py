@@ -16,8 +16,13 @@ _INK, _MUTED, _SOLID_EDGE = "#191919", "#666666", "#3a3a3a"
 _SERIES = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2", "#ec4647"]
 
 
-def plot_slice(project, axis: str = "z", position: float | None = None, *, figure: Figure | None = None):
-    """Temperature (C) on a plane normal to `axis`, with airflow arrows if solved."""
+def plot_slice(project, axis: str = "z", position: float | None = None, *, figure: Figure | None = None,
+               window: tuple | None = None):
+    """Temperature (C) on a plane normal to `axis`, with airflow arrows if solved.
+
+    window ((x0, y0, z0), (x1, y1, z1)) in metres zooms the view and colour scale.
+    Side cuts stretch the height, since electronics are thin.
+    """
     mesh, result = project.mesh, project.result
     if mesh is None or result is None:
         raise RuntimeError("Solve the project before plotting")
@@ -33,7 +38,20 @@ def plot_slice(project, axis: str = "z", position: float | None = None, *, figur
     figure = figure or Figure(figsize=(7, 5), layout="constrained")
     figure.clear()
     ax = figure.add_subplot()
-    picture = ax.pcolormesh(edges[a] * 1e3, edges[b] * 1e3, np.ma.masked_invalid(field).T, cmap=TEMPERATURE_CMAP)
+    limits = {}
+    if window is not None:
+        shown = field
+        for index, direction in enumerate((a, b)):
+            low, high = window[0][direction], window[1][direction]
+            centres = 0.5 * (edges[direction][:-1] + edges[direction][1:])
+            inside = np.where((centres >= low) & (centres <= high))[0]
+            shown = np.take(shown, inside, axis=index)
+            limits[index] = (low * 1e3, high * 1e3)
+        if np.any(np.isfinite(shown)):
+            limits["colour"] = (np.nanmin(shown), np.nanmax(shown))
+    low, high = limits.get("colour", (None, None))
+    picture = ax.pcolormesh(edges[a] * 1e3, edges[b] * 1e3, np.ma.masked_invalid(field).T,
+                            cmap=TEMPERATURE_CMAP, vmin=low, vmax=high)
     bar = figure.colorbar(picture, ax=ax)
     bar.set_label("Temperature (°C)", color=_MUTED)
 
@@ -60,7 +78,10 @@ def plot_slice(project, axis: str = "z", position: float | None = None, *, figur
     ax.set_title(f"{project.name}: {axis} = {value:.2f} mm", color=_INK)
     ax.set_xlabel(f"{'xyz'[a]} (mm)", color=_MUTED)
     ax.set_ylabel(f"{'xyz'[b]} (mm)", color=_MUTED)
-    ax.set_aspect("equal")
+    ax.set_aspect("equal" if normal == 2 else "auto")
+    if window is not None:
+        ax.set_xlim(*limits[0])
+        ax.set_ylim(*limits[1])
     return figure
 
 

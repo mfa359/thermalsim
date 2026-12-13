@@ -254,7 +254,8 @@ def stack_3d(name="U1", width=30.0, depth=30.0, dies=(
                   **_centre(package, dies[0]))
     if bond == "hybrid":
         # Copper pads in oxide: about 20 % copper by area.
-        joint = Material("hybrid_bond", (2.0, 2.0, 0.2 * 385 + 0.8 * 1.4), 3500, 650, 0.8)
+        joint = Material("hybrid_bond", (2.0, 2.0, 0.2 * 385 + 0.8 * 1.4), 3500, 650, 0.8,
+                         category="Effective")
         gap = 0.005
     else:
         joint = _bumps("microbumps", microbump_diameter, microbump_pitch)
@@ -263,7 +264,7 @@ def stack_3d(name="U1", width=30.0, depth=30.0, dies=(
     si = lib["silicon"]
     kz = (1 - tsv_fraction) * 148 + tsv_fraction * 385
     tsv_silicon = package.custom(Material("silicon_tsv", (148.0, 148.0, kz), si.rho, si.cp, si.emissivity,
-                                          k_exponent=si.k_exponent))
+                                          category="Die", k_exponent=si.k_exponent))
     for index, die in enumerate(dies):
         if index:
             package.layer(f"bond_{die.name}", z, gap, joint_name, priority=20, **_centre(package, die))

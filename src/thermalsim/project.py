@@ -11,7 +11,7 @@ from thermalsim.materials import Material, default_library
 from thermalsim.mesh import Mesh, build_mesh
 from thermalsim.objects import Block, Component, Fan, Solid
 from thermalsim.results import SolveResult
-from thermalsim.solver import solve_model
+from thermalsim.solver import face_arrays, solve_model
 
 
 class Project:
@@ -210,7 +210,8 @@ class Project:
         for index, source in enumerate(mesh.sources):
             if source.material in self.materials:
                 exponent[mesh.object_id == index] = self.materials[source.material].k_exponent
-        half = [(face, face.k_over_half) for face in mesh.faces if face.dest == "dirichlet"]
+        faces = face_arrays(mesh)
+        half = faces.k_over_half.copy()
         cell_of = np.zeros((mesh.n_dof, 3), dtype=int)
         cell_of[mesh.dof[mesh.dof >= 0]] = np.argwhere(mesh.dof >= 0)
         previous = None
@@ -227,8 +228,7 @@ class Project:
             factor = np.ones(mesh.shape)
             factor[solid] = (np.clip(temperature[solid], 150.0, 900.0) / 298.15) ** exponent[solid]
             mesh.kx, mesh.ky, mesh.kz = (k * factor for k in base)
-            for face, value in half:
-                face.k_over_half = value * factor[tuple(cell_of[face.dof])]
+            faces.k_over_half = half * factor[tuple(cell_of[faces.dof].T)]
         result.converged = False
         return result
 

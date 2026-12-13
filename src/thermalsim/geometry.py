@@ -12,6 +12,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from thermalsim.compute import ray_hits
 from thermalsim.objects import Solid
 
 
@@ -34,24 +35,9 @@ def points_inside(triangles: np.ndarray, xc: np.ndarray, yc: np.ndarray, zc: np.
     xs = xc + 1.31e-7 * span
     ys = yc + 2.17e-7 * span
     hits = np.zeros((len(xc), len(yc), len(zc) + 1), dtype=np.int32)
-    for a, b, c in triangles:
-        denom = (b[1] - c[1]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[1] - c[1])
-        if abs(denom) < 1e-14 * span * span:
-            continue
-        i0, i1 = np.searchsorted(xs, (min(a[0], b[0], c[0]), max(a[0], b[0], c[0])))
-        j0, j1 = np.searchsorted(ys, (min(a[1], b[1], c[1]), max(a[1], b[1], c[1])))
-        if i0 == i1 or j0 == j1:
-            continue
-        px = xs[i0:i1][:, None]
-        py = ys[j0:j1][None, :]
-        wa = ((b[1] - c[1]) * (px - c[0]) + (c[0] - b[0]) * (py - c[1])) / denom
-        wb = ((c[1] - a[1]) * (px - c[0]) + (a[0] - c[0]) * (py - c[1])) / denom
-        wc = 1.0 - wa - wb
-        ii, jj = np.nonzero((wa >= 0) & (wb >= 0) & (wc >= 0))
-        if ii.size == 0:
-            continue
-        z = wa[ii, jj] * a[2] + wb[ii, jj] * b[2] + wc[ii, jj] * c[2]
-        np.add.at(hits, (ii + i0, jj + j0, np.searchsorted(zc, z)), 1)
+    ray_hits(np.ascontiguousarray(triangles, dtype=float), np.ascontiguousarray(xs, dtype=float),
+             np.ascontiguousarray(ys, dtype=float), np.ascontiguousarray(zc, dtype=float), hits,
+             1e-14 * span * span)
     above = np.cumsum(hits[:, :, ::-1], axis=2)[:, :, ::-1][:, :, 1:]
     return above % 2 == 1
 
