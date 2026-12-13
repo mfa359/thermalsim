@@ -33,6 +33,16 @@ Open:
 3. 3D modeller tab; 3D preset views, zoom to fit, click to select.
 4. `physics-verifier` review of `cfd.py`.
 
+## Setting up on another PC
+
+1. Install Git, and Python 3.12 from python.org (keeps the `py` launcher).
+2. `git clone <repository URL>`, then open that folder.
+3. `powershell -ExecutionPolicy Bypass -File .\setup.ps1`
+4. Check: `& "$env:LOCALAPPDATA\thermalsim\venv\Scripts\python.exe" -m pytest`
+5. When you stop, commit and `git push`; on the other PC, `git pull` first.
+
+`checkpoints/` is not in the repository; the git history replaces it.
+
 ## Borrowing from other projects
 
 User rule: extend the tool, do not change its structure or objective. Third-party
