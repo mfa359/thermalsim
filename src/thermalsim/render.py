@@ -43,7 +43,8 @@ def _outlines(ex, ey, ids):
 
 
 def draw_field(figure: Figure, x_edges, y_edges, celsius, ids, *, labels=("x (mm)", "y (mm)"), title="",
-               cmap="inferno", isotherms=12, flux=None, window=None, equal=True, resolution=700):
+               cmap="inferno", isotherms=12, flux=None, window=None, equal=True, resolution=700,
+               quantity="Temperature", unit="°C", digits=1):
     """Draw a (nx, ny) Celsius field; NaN marks air. Edges are in millimetres.
 
     flux is (qx, qy) cell arrays for heat-flow arrows. window is
@@ -84,17 +85,17 @@ def draw_field(figure: Figure, x_edges, y_edges, celsius, ids, *, labels=("x (mm
     image = ax.imshow(np.ma.masked_invalid(values).T, extent=(x0, x1, y0, y1), origin="lower", cmap=cmap,
                       vmin=low, vmax=high, interpolation="bilinear", aspect="equal" if equal else "auto")
     bar = figure.colorbar(image, ax=ax, fraction=0.046, pad=0.02, aspect=30)
-    bar.set_label("Temperature (°C)")
+    bar.set_label(f"{quantity} ({unit})")
     bar.outline.set_visible(False)
     bar.set_ticks(np.linspace(low, high, 7))
-    bar.ax.set_yticklabels([f"{v:.1f}" for v in np.linspace(low, high, 7)])
+    bar.ax.set_yticklabels([f"{v:.{digits}f}" for v in np.linspace(low, high, 7)])
 
     halo = [patheffects.withStroke(linewidth=2.5, foreground="#000000aa")]
     if isotherms and high - low > 1e-3:
         levels = np.linspace(low, high, isotherms + 2)[1:-1]
         contours = ax.contour(gx, gy, np.ma.masked_invalid(values).T, levels=levels, colors="#ffffff",
                               linewidths=0.6, alpha=0.55)
-        for text in ax.clabel(contours, levels=levels[1::3], fmt="%.1f", fontsize=7):
+        for text in ax.clabel(contours, levels=levels[1::3], fmt=f"%.{digits}f", fontsize=7):
             text.set_path_effects(halo)
     ax.add_collection(LineCollection(_outlines(ex, ey, ids), colors="#ffffff", linewidths=0.7, alpha=0.45))
 
@@ -116,7 +117,7 @@ def draw_field(figure: Figure, x_edges, y_edges, celsius, ids, *, labels=("x (mm
     hot = np.unravel_index(np.nanargmax(values), values.shape)
     ax.plot(gx[hot[0]], gy[hot[1]], marker="o", markersize=9, markerfacecolor="none",
             markeredgecolor="#ffffff", markeredgewidth=1.6)
-    ax.annotate(f"max {high:.1f} °C", (gx[hot[0]], gy[hot[1]]), textcoords="offset points", xytext=(12, 12),
+    ax.annotate(f"max {high:.{digits}f} {unit}", (gx[hot[0]], gy[hot[1]]), textcoords="offset points", xytext=(12, 12),
                 color="#ffffff", fontsize=9, fontweight="bold",
                 arrowprops={"arrowstyle": "-", "color": "#ffffff"},
                 bbox={"boxstyle": "round,pad=0.3", "fc": "#000000bb", "ec": "none"})
@@ -133,6 +134,10 @@ def draw_field(figure: Figure, x_edges, y_edges, celsius, ids, *, labels=("x (mm
         return float(interpolate((x, y)))
 
     return probe
+
+
+# Slice views and their units. All but temperature need a CFD result.
+QUANTITIES = {"Temperature": "°C", "Air speed": "m/s", "Pressure": "Pa"}
 
 
 def cell_flux(x_edges_m, y_edges_m, celsius, kx, ky):
@@ -153,8 +158,10 @@ def cell_flux(x_edges_m, y_edges_m, celsius, kx, ky):
 
 
 def draw_slice(project, axis: str, position: float | None, *, figure: Figure, window=None, cmap="inferno",
-               isotherms=12, arrows=False):
-    """draw_field for a cut through a solved 3D project. window is in metres, as in plots.plot_slice."""
+               isotherms=12, arrows=False, quantity="Temperature"):
+    """draw_field for a cut through a solved 3D project. window is in metres, as in plots.plot_slice.
+
+    A CFD result can also show air speed or pressure, and its arrows are the air velocity."""
     mesh, result = project.mesh, project.result
     if mesh is None or result is None:
         raise RuntimeError("Solve the model before plotting")
@@ -167,16 +174,25 @@ def draw_slice(project, axis: str, position: float | None, *, figure: Figure, wi
     a, b = [i for i in range(3) if i != normal]
     celsius = np.take(result.temperature, k, axis=normal) - 273.15
     ids = np.take(mesh.object_id, k, axis=normal)
+    velocity = getattr(result, "velocity", None)
+    values, digits = celsius, 1
+    if velocity is not None and quantity != "Temperature":
+        field = np.sqrt(np.sum(velocity**2, axis=0)) if quantity == "Air speed" else result.pressure_field
+        values = np.where(ids < 0, np.take(field, k, axis=normal), np.nan)
+        digits = 3
     flux = None
     conductivities = (getattr(mesh, "kx", None), getattr(mesh, "ky", None), getattr(mesh, "kz", None))
-    if arrows and conductivities[0] is not None:
+    if arrows and velocity is not None:
+        flux = tuple(np.take(velocity[d], k, axis=normal) for d in (a, b))
+    elif arrows and conductivities[0] is not None:
         flux = cell_flux(edges[a], edges[b], celsius, np.take(conductivities[a], k, axis=normal),
                          np.take(conductivities[b], k, axis=normal))
     view = None
     if window is not None:
         view = tuple((window[0][d] * 1e3, window[1][d] * 1e3) for d in (a, b))
     where = 0.5 * (edges[normal][k] + edges[normal][k + 1]) * 1e3
-    return draw_field(figure, edges[a] * 1e3, edges[b] * 1e3, celsius, ids,
+    return draw_field(figure, edges[a] * 1e3, edges[b] * 1e3, values, ids,
                       labels=(f"{'xyz'[a]} (mm)", f"{'xyz'[b]} (mm)"),
                       title=f"{project.name}   cut at {axis} = {where:.2f} mm", cmap=cmap,
-                      isotherms=isotherms, flux=flux, window=view, equal=normal == 2)
+                      isotherms=isotherms, flux=flux, window=view, equal=normal == 2,
+                      quantity=quantity, unit=QUANTITIES[quantity], digits=digits)

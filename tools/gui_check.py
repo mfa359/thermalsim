@@ -114,6 +114,43 @@ def main():
     pump()
     print("kicad board solved:", app.project.result.converged, "| notes:", notes)
     shot("8c_kicad_solved")
+    # CFD on the KiCad board: live residuals, air speed and pressure views, streamlines
+    from thermalsim.flowpanel import MODEL
+
+    app.tabs.select(2)
+    app.airflow.source.set(MODEL)
+    app.project.result = None
+    shot("11a_cfd_setup")
+    app.guarded(app.airflow.run)
+    pump()
+    print("cfd on model:", app.project.result.converged, app.airflow.state_text.cget("text"))
+    shot("11b_cfd_temperature")
+    app.quantity.set("Air speed")
+    app.guarded(app._redraw_slice)
+    shot("11c_cfd_speed")
+    app.quantity.set("Pressure")
+    app.guarded(app._redraw_slice)
+    shot("11d_cfd_pressure")
+    app.quantity.set("Temperature")
+    app.result_views.select(1)
+    pump(1.5)
+    app.guarded(app.show_result_3d)
+    shot("11e_cfd_streamlines")
+    app.result_views.select(0)
+    app.tabs.select(2)
+    shot("11f_cfd_residuals")
+    # CFD on a package in forced air
+    from thermalsim.flowpanel import FORCED, PACKAGE
+
+    app.library.selection_set("QFN")
+    pump(0.3)
+    app.tabs.select(2)
+    app.airflow.source.set(PACKAGE)
+    app.airflow.cooling.set(FORCED)
+    app.guarded(app.airflow.run)
+    pump()
+    print("cfd on package:", app.project.result.converged, app.airflow.state_text.cget("text"))
+    shot("12_cfd_package_forced")
     # 2D: build from a package, solve, then save everything and reopen it
     app.library.selection_set("FCBGA")
     pump(0.4)

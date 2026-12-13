@@ -24,12 +24,13 @@ from matplotlib.patches import Patch, Rectangle
 
 from thermalsim import catalog, compute, jedec, matlib, theme
 from thermalsim.designer2d import Designer2D
+from thermalsim.flowpanel import AirflowPanel
 from thermalsim.materials import Material
 from thermalsim.packages import MM, Die, power_map_csv
 from thermalsim.plots import save_figure
 from thermalsim.project import Project
 from thermalsim.projectio import load_project, save_project
-from thermalsim.render import COLOURMAPS, draw_slice
+from thermalsim.render import COLOURMAPS, QUANTITIES, draw_slice
 from thermalsim.session import load_session, save_session
 from thermalsim.model2d import Model2D
 from thermalsim.view3d import Viewer3D
@@ -743,6 +744,8 @@ class App(tk.Tk):
             ttk.Label(box, text=text).pack(side="left", padx=10)
         self.progress = ttk.Progressbar(page, mode="indeterminate")
         self.progress.pack(fill="x", pady=10)
+        self.airflow = AirflowPanel(page, self, _plot_area)
+        self.airflow.pack(fill="both", expand=True)
 
     def _settings(self):
         if self.package is None:
@@ -856,12 +859,16 @@ class App(tk.Tk):
         self.cmap.set("Inferno")
         self.cmap.pack(side="left", padx=6)
         self.cmap.bind("<<ComboboxSelected>>", lambda _e: self.guarded(self._recolour))
+        self.quantity = ttk.Combobox(row, state="readonly", width=12, values=list(QUANTITIES))
+        self.quantity.set("Temperature")
+        self.quantity.pack(side="left", padx=(0, 4))
+        self.quantity.bind("<<ComboboxSelected>>", lambda _e: self.guarded(self._redraw_slice))
         self.zoom, self.isotherms, self.arrows = (tk.BooleanVar(value=v) for v in (True, True, False))
-        for label, var in (("Zoom", self.zoom), ("Isotherms", self.isotherms), ("Heat flow", self.arrows)):
+        for label, var in (("Zoom", self.zoom), ("Isotherms", self.isotherms), ("Arrows", self.arrows)):
             ttk.Checkbutton(row, text=label, variable=var,
                             command=lambda: self.guarded(self._redraw_slice)).pack(side="left", padx=4)
         self.button(row, "Zth curve", self._show_zth).pack(side="left", padx=4)
-        self.readout = ttk.Label(flat, text="Move the pointer over the map to read temperatures",
+        self.readout = ttk.Label(flat, text="Move the pointer over the map to read values",
                                  foreground=theme.ACCENT)
         self.readout.pack(anchor="e")
         self.result_figure, self.result_canvas = _plot_area(flat, toolbar=True)
@@ -879,19 +886,22 @@ class App(tk.Tk):
         scale.pack(side="left", padx=4)
         scale.bind("<ButtonRelease-1>", lambda _e: self.guarded(lambda: self.show_result_3d(keep=True)))
         self.hide_board, self.hide_mold = tk.BooleanVar(value=False), tk.BooleanVar(value=False)
+        self.streamlines = tk.BooleanVar(value=True)
         self.show_cells = tk.BooleanVar(value=False)
         for label, var in (("Hide board", self.hide_board), ("Hide mold / lid", self.hide_mold),
-                           ("Show mesh", self.show_cells)):
+                           ("Show mesh", self.show_cells), ("Streamlines", self.streamlines)):
             ttk.Checkbutton(row, text=label, variable=var,
                             command=lambda: self.guarded(lambda: self.show_result_3d(keep=True))).pack(
                                 side="left", padx=6)
         self.button(row, "Save 3D picture...", self.save_picture).pack(side="right")
-        ttk.Label(row, text="drag: turn   right-drag: pan   wheel: zoom", foreground=theme.MUTED).pack(
+        ttk.Label(row, text="drag, right-drag, wheel", foreground=theme.MUTED).pack(
             side="right", padx=8)
         self.result_view = Viewer3D(solid)
         self.result_view.pack(fill="both", expand=True)
         self.result_views.bind("<<NotebookTabChanged>>",
                                lambda _e: self.after(60, lambda: self.guarded(self.show_result_3d)))
+
+    part_table = staticmethod(part_table)
 
     def show_result_3d(self, keep=False):
         project = self.project
@@ -907,15 +917,19 @@ class App(tk.Tk):
         if self.hide_mold.get():
             hide += ["mold", ".lid", "encapsulant", "foot_", "glue_"]
         temperature = project.result.temperature - 273.15
+        velocity = getattr(project.result, "velocity", None) if self.streamlines.get() else None
         if self.zoom.get() and self.focus_box:
             keep_cells = [np.where((0.5 * (e[1:] + e[:-1]) >= self.focus_box[0][a] / MM)
                                    & (0.5 * (e[1:] + e[:-1]) <= self.focus_box[1][a] / MM))[0]
                           for a, e in enumerate(edges)]
             edges = [e[k[0]: k[-1] + 2] for e, k in zip(edges, keep_cells)]
             ids, temperature = (v[np.ix_(*keep_cells)] for v in (ids, temperature))
+            if velocity is not None:
+                velocity = velocity[np.ix_(range(3), *keep_cells)]
         self.result_view.show(dict(edges_mm=edges, ids=ids, names=names, temperature=temperature,
                                    cmap=COLOURMAPS[self.cmap.get()], cut=float(self.result_cut.get()),
-                                   hide=tuple(hide), show_edges=self.show_cells.get()), keep_view=keep)
+                                   hide=tuple(hide), show_edges=self.show_cells.get(), velocity=velocity),
+                              keep_view=keep)
 
     def save_picture(self):
         path = self._ask_save(".png", "PNG")
@@ -931,12 +945,14 @@ class App(tk.Tk):
     def _show_slice(self, axis, position=None):
         if self.project is None or self.project.result is None:
             return
+        if getattr(self.project.result, "velocity", None) is None:
+            self.quantity.set("Temperature")  # only CFD results have air speed and pressure
         self.axis.set(axis)
         self.slice_at = position
         window = self.focus_box if self.zoom.get() else None
         self.probe = draw_slice(self.project, axis, position, figure=self.result_figure, window=window,
                                 cmap=COLOURMAPS[self.cmap.get()], isotherms=12 if self.isotherms.get() else 0,
-                                arrows=self.arrows.get())
+                                arrows=self.arrows.get(), quantity=self.quantity.get())
         self.result_canvas.draw()
 
     def _redraw_slice(self):
@@ -949,7 +965,9 @@ class App(tk.Tk):
     def _hover(self, event):
         value = self.probe(event.xdata, event.ydata) if self.probe and event.xdata is not None else None
         self.readout.configure(text="" if value is None else
-                               f"{event.xdata:.2f}, {event.ydata:.2f} mm    {value:.2f} °C")
+                               f"{event.xdata:.2f}, {event.ydata:.2f} mm    "
+                               f"{value:.3g} {QUANTITIES[self.quantity.get()]}" if self.quantity.get() != "Temperature"
+                               else f"{event.xdata:.2f}, {event.ydata:.2f} mm    {value:.2f} °C")
 
     def _move_slice(self):
         if self.project is None:

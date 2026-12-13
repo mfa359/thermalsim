@@ -32,6 +32,11 @@ def write_vtk(path: str | Path, mesh: Mesh, result: SolveResult) -> None:
         handle.write(f"CELL_DATA {nx * ny * nz}\n")
         _scalars(handle, "temperature", temperature.ravel(order="F"))
         _scalars(handle, "solid", solid.ravel(order="F"))
+        velocity = getattr(result, "velocity", None)
+        if velocity is not None:  # airflow results
+            _scalars(handle, "pressure_Pa", np.nan_to_num(result.pressure_field).ravel(order="F"))
+            handle.write("VECTORS velocity_m_per_s float\n")
+            np.savetxt(handle, np.stack([v.ravel(order="F") for v in velocity], axis=1), fmt="%.8g")
 
 
 def _coords(handle, axis: str, values: np.ndarray) -> None:

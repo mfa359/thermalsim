@@ -12,7 +12,7 @@ Focus: **chip packaging and small boards.** Each milestone is a git commit.
 - [x] App: save/open with results, 3D viewer, 2D designer, heat maps
 - [x] Code review of the last GUI milestone (earlier code not reviewed)
 - [x] KiCad board import (reader from fem-pcb-sim, MIT)
-- [ ] Airflow (CFD) solver, checked against benchmarks  ← **in progress, see below**
+- [x] Airflow (CFD) solver, benchmarked, in the app with streamlines
 - [ ] 3D modeller inside the app
 - [ ] 3D navigation and airflow streamlines
 - [ ] Validation against a measured or Icepak-simulated package
@@ -20,35 +20,21 @@ Focus: **chip packaging and small boards.** Each milestone is a git commit.
 
 ## Start here next session
 
-Latest request: "put CFD, make it 3D modeling, simulation and navigation".
+The user asked for "CFD similar to Icepak". A first version is done; all tests
+pass. What would bring it closer, most useful first:
 
-### 1. CFD (written, not yet working)
+1. Accuracy: second-order differencing and wall functions (or a k-epsilon or
+   LVEL turbulence model). Default FCBGA junction: CFD 144.3 C with 10 mm air
+   cells, 146.2 C with 3 mm; correlations 116.3 C. So the air mesh is not the
+   cause. Not yet tried: in-plane cell near the package, radiation model,
+   turbulence setting.
+2. Thermal vias for KiCad boards (`jedec.board_model` has the via-block pattern).
+3. Fans, vents and openings placed from the app (the solver supports them; the
+   app only offers open room, forced air along +x and sealed box).
+4. Transient CFD.
 
-`src/thermalsim/cfd.py` and `tests/test_cfd.py` exist. **4 tests fail, 1 passes.**
-Nothing else imports `cfd`, so the rest of the app is unaffected.
-
-Known cause: in `_momentum`, transverse loop, `flow.u[t]` is already stored with
-axis `t` first. Replace `v = np.moveaxis(flow.u[t], t, 0)` with `v = flow.u[t]`.
-No benchmark has run yet, so expect more bugs after this one.
-
-Run: `& "$env:LOCALAPPDATA\thermalsim\venv\Scripts\python.exe" -m pytest tests/test_cfd.py -q`
-
-Targets: Poiseuille u_max = 1.5 U (2%) and dp/dx (4%); heated cavity Nusselt
-2.243 at Ra 1e4 and 4.519 at Ra 1e5 (5%); heated block energy balance (1%).
-
-Then: `Project.solve_flow()`, save/open of velocity and pressure in `session.py`,
-VTK velocity export, a CFD option in the app with a live residual plot and Stop
-button, and remove "No airflow (CFD) solution yet" from `README.md`.
-
-### 2. 3D modeller tab
-
-Use the shapes in `cad.py`: add primitives, move/rotate/scale, combine and cut,
-pattern, part tree, assign material and power, then simulate.
-
-### 3. 3D navigation (`view3d.py`)
-
-Preset views, orthographic toggle, zoom to fit, click to select a part,
-streamlines.
+Not done: 3D modeller tab; 3D preset views, zoom to fit, click to select;
+`physics-verifier` review of `cfd.py`.
 
 ## Borrowing from other projects
 
@@ -66,7 +52,7 @@ labels its trace formula IPC-2152, but the constants look like IPC-2221.
 
 - `python` is not on PATH. Use the venv above; `.\setup.ps1` rebuilds it.
 - Snapshot: `.\checkpoint.ps1 <name>`. Git is in `C:\Program Files\Git\cmd`.
-- All tests other than CFD passed (96) before `cfd.py` was added.
+- All 109 tests passed after the CFD milestone.
 - Project skills (`.claude/skills/`): `verify-app`, `save-milestone`.
 - Project agents (`.claude/agents/`): `physics-verifier` (written here);
   `code-architect`, `code-reviewer`, `pr-test-analyzer` (unchanged from

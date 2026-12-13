@@ -15,7 +15,8 @@ Python library.
 | 1. Package | Pick a template and size preset, edit dimensions, dies and power. See it as a drawing or in 3D. |
 | 2. Materials | Search the library, or add your own material. |
 | 3. Analyse | Temperature map, JEDEC metrics, or transient Zth. |
-| 4. Results | Heat map (cut plane, isotherms, heat-flow arrows, pointer readout) and rotatable 3D. |
+| Airflow (CFD), on the Analyse tab | Solve air and solids together: natural convection, forced air or a sealed box, with a live convergence plot and Stop. |
+| 4. Results | Heat map (cut plane, isotherms, arrows, pointer readout; air speed and pressure after CFD) and rotatable 3D with streamlines. |
 | 2D designer | Draw a cross-section, or take one from a package, and solve it in seconds. |
 | CAD / board import | STEP, IGES, BREP, STL, OBJ, PLY, OFF, glTF, 3MF, or an IDF or KiCad board. |
 
@@ -56,6 +57,14 @@ for i in range(6):
 sink.export("sink.step")
 ```
 
+CFD from Python:
+
+```python
+project = jedec.board_model(package).with_air(0.015, 0.015, 0.04)
+result = project.solve_flow(max_cell=0.01)            # open room
+project.solve_flow(sides={"-x": ("inlet", 2.0), "+x": "open"})
+```
+
 `examples/fan_cooled_box.py` shows the lower-level cabinet API (metres), which
 also has cold plates, Joule heating, fans and parameter sweeps.
 
@@ -65,10 +74,18 @@ The KiCad file reader comes from
 
 ## How far to trust the numbers
 
-The solver computes heat conduction in the solids. Cooling to air comes from
-standard convection and radiation formulas.
+The normal analyses compute heat conduction in the solids, with cooling to air
+from standard convection and radiation formulas. **Airflow (CFD)** computes the
+air as well.
 
-- **No airflow (CFD) solution yet.**
+- CFD is steady, with laminar or mixing-length turbulence, first-order
+  differencing and no wall functions. There is no k-epsilon model or
+  non-uniform body-fitted mesh, so it is well short of Icepak.
+- CFD is checked against channel flow and heated-cavity benchmarks, not against
+  measured electronics. On the default QFN it gave a junction temperature close
+  to the correlation model (48 vs 46 C). On the default FCBGA it ran much hotter
+  (144 vs 116 C), and refining the air mesh did not close the gap. Which is
+  nearer the truth is not known.
 - **Not validated** against measurements, Icepak or published package data. The
   tests check the solver against hand-calculable cases and energy balance.
 - Solder balls, bumps and laminates are replaced by equivalent layers.

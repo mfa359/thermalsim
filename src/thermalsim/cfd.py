@@ -22,9 +22,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
+import pyamg
 from scipy.sparse import coo_matrix, diags
 from scipy.sparse.csgraph import connected_components
-from scipy.sparse.linalg import LinearOperator, bicgstab, spilu, spsolve
+from scipy.sparse.linalg import bicgstab, spsolve
 from scipy.spatial import cKDTree
 
 from thermalsim import compute
@@ -204,7 +205,7 @@ def _momentum(flow: _Flow, a, mu, pressure, buoyancy, rho, relax, false_dt):
 
     # Across: flux is the transverse velocity averaged over the two half cells.
     for position, t in ((1, others[0]), (2, others[1])):
-        v = np.moveaxis(flow.u[t], t, 0)  # t first, then the other two in x,y,z order
+        v = flow.u[t]  # stored with t first, then the other two in x,y,z order
         axes_now = [t] + [i for i in range(3) if i != t]
         v = np.transpose(v, [axes_now.index(i) for i in (a, *others)])
         half = 0.5 * da[:, None, None] * v
@@ -254,7 +255,11 @@ def _momentum(flow: _Flow, a, mu, pressure, buoyancy, rho, relax, false_dt):
         total = float(np.sum(fan["area"]))
         q = max(float(np.sum(fan["sign"] * u[fan["plane"]] * fan["area"])), 0.0)
         step = max(total * 0.05, 1e-7)
-        slope = max((fan["curve"].pressure(q) - fan["curve"].pressure(q + step)) / step, 0.0)
+        curve = fan["curve"]
+        slope = max((curve.pressure(q) - curve.pressure(q + step)) / step, 0.0)
+        # A fan curve is flat near zero flow. Damping by at least its average slope stops overshoot.
+        full = curve.table[-1][0] if curve.table is not None else curve.qmax
+        slope = max(slope, curve.pressure(0.0) / full)
         fan["dp"] += 0.3 * (fan["curve"].pressure(q) - fan["dp"])
         fan["flow"] = q
         force = fan["sign"] * fan["dp"] * area * fan["faces"]
@@ -291,9 +296,15 @@ def _momentum(flow: _Flow, a, mu, pressure, buoyancy, rho, relax, false_dt):
 
 
 def _solve_momentum(matrix, rhs, guess):
+    """Solve for the change from `guess`, so the tolerance is relative to what is still wrong."""
+    residual = rhs - matrix @ guess
     inverse = diags(1.0 / matrix.diagonal())
-    solution, info = bicgstab(matrix, rhs, x0=guess, rtol=1e-3, maxiter=200, M=inverse)
-    return spsolve(matrix.tocsc(), rhs) if info != 0 or not np.all(np.isfinite(solution)) else solution
+    step, info = bicgstab(matrix, residual, rtol=0.05, maxiter=40, M=inverse)
+    # SIMPLE only needs an improvement here: keep a partial answer if it is one.
+    if info != 0 and not (np.all(np.isfinite(step))
+                          and np.linalg.norm(residual - matrix @ step) < 0.5 * np.linalg.norm(residual)):
+        step = spsolve(matrix.tocsc(), residual)
+    return guess + step, float(np.abs(residual).sum()), float(np.abs(matrix.diagonal() * guess).sum())
 
 
 def _pressure_correction(flow: _Flow, d, rho, cache):
@@ -379,14 +390,39 @@ def _eddy_viscosity(flow: _Flow, mixing_length):
     return np.where(flow.fluid, mixing_length**2 * np.sqrt(2.0 * np.sum(strain**2, axis=(0, 1))), 0.0)
 
 
-def solve_flow(
+class _Diverged(RuntimeError):
+    pass
+
+
+# (velocity relaxation, pressure relaxation, false time step in s): fast first, then safer.
+_SETTINGS = ((0.8, 0.2, None), (0.5, 0.3, 0.02), (0.3, 0.2, 0.005))
+
+
+def solve_flow(mesh, *, relax_u: float | None = None, relax_p: float | None = None,
+               false_dt: float | None = None, **options) -> FlowResult:
+    """Solve on a built mesh. See _simple for the options.
+
+    With no relaxation or false time step given, a run that diverges is started
+    again with stronger damping.
+    """
+    if relax_u is not None or relax_p is not None or false_dt is not None:
+        return _simple(mesh, relax_u=relax_u or 0.8, relax_p=relax_p or 0.2, false_dt=false_dt, **options)
+    for u, p, dt in _SETTINGS:
+        try:
+            return _simple(mesh, relax_u=u, relax_p=p, false_dt=dt, **options)
+        except _Diverged as error:
+            last = error
+    raise last
+
+
+def _simple(
     mesh, *, sides: dict, ambient: float, pressure: float = 101325.0, gravity=(0.0, 0.0, -1.0),
     fans=(), openings=(), components=(), turbulence: str = "zero-equation", radiation: bool = True,
     outside_h: float = 0.0, side_temperature: dict | None = None, sinks=(), max_iter: int = 600,
-    tol: float = 1e-3, relax_u: float = 0.6, relax_p: float = 0.3, false_dt: float | None = None,
+    tol: float = 1e-3, relax_u: float = 0.8, relax_p: float = 0.2, false_dt: float | None = None,
     progress=None, stop=None,
 ) -> FlowResult:
-    """Solve on a built mesh. progress(iteration, continuity, dT) is called each pass;
+    """SIMPLE iterations. progress(iteration, continuity, dT) is called each pass;
     stop() returning True ends early with converged False."""
     if turbulence not in ("laminar", "zero-equation"):
         raise ValueError("turbulence must be 'laminar' or 'zero-equation'")
@@ -453,6 +489,7 @@ def solve_flow(
         change = 0.0
         d = []
         updates = []
+        unbalanced = scale_u = 0.0
         for a in range(3):
             matrix, b, ids, coefficient = _momentum(flow, a, mu, p, buoyancy, rho, relax_u, false_dt)
             d.append(coefficient)
@@ -460,7 +497,10 @@ def solve_flow(
                 updates.append(None)
                 continue
             mask = ids >= 0
-            updates.append((mask, _solve_momentum(matrix, b, flow.u[a][mask])))
+            values, residual, size = _solve_momentum(matrix, b, flow.u[a][mask])
+            unbalanced += residual
+            scale_u += size
+            updates.append((mask, values))
         for a, update in enumerate(updates):
             if update is None:
                 continue
@@ -474,8 +514,8 @@ def solve_flow(
             flow.u[a] += d[a] * (pp[:-1] - pp[1:])
         p += relax_p * correction
         speed = max(float(np.max(np.abs(u), initial=0.0)) for u in flow.u)
-        if not np.isfinite(speed) or speed > 1e3:
-            raise RuntimeError("The airflow solution diverged. Try a finer mesh or a false time step.")
+        if not np.isfinite(speed) or speed > max(50.0, 10.0 * inlet_speed):  # not physical here
+            raise _Diverged("The airflow solution diverged. Try a finer mesh.")
 
         # Continuity residual, scaled by the largest mass flow seen so far.
         imbalance = np.zeros(flow.n)
@@ -496,6 +536,7 @@ def solve_flow(
         theta = theta_new
         buoyancy = np.where(fluid, buoyancy + 0.5 * (theta - buoyancy), 0.0)
 
+        momentum = unbalanced / max(scale_u, 1e-30)
         history.append((iteration, continuity, delta))
         if progress is not None:
             progress(iteration, continuity, delta)
@@ -503,9 +544,15 @@ def solve_flow(
         # Boundaries held at a temperature can pass heat with no source inside.
         scale = max(abs(power_total), out["through"], 1e-12)
         balance_ok = abs(power_total - heat_out) <= 0.01 * scale
-        if iteration > 8 and continuity < tol and delta < 0.02 and change < 0.01 * max(speed, 0.01) and balance_ok:
+        if iteration > 8 and continuity < tol and momentum < tol and delta < 0.02 and change < 0.01 * max(speed, 0.01) and balance_ok:
             converged = True
             break
+        # No progress over the last hundred passes: add inertia, which stops the flow from hunting.
+        if false_dt is None and iteration >= 150 and iteration % 50 == 0:
+            recent = min(entry[2] for entry in history[-50:])
+            before = min(entry[2] for entry in history[-100:-50])
+            if recent > 0.02 and recent > 0.5 * before:
+                false_dt, relax_u, relax_p = 0.02, 0.5, 0.3
 
     temperature = theta + ambient
     heat_out = out["air"] + out["fixed"]
@@ -599,10 +646,17 @@ def _energy(flow, conductivity, junctions, cell_of_dof, rho, cp, air, nu_t, prev
                 g = kk[layer] * area / half
                 boundary.append((which.ravel(), g.ravel(), np.full(which.size, held - ambient)))
             elif outside_h > 0 and flow.side_kind(a, high) == "wall":
-                g = np.where(gas_here, 0.0, area / (1.0 / outside_h + half / kk[layer]))
+                g = area / (1.0 / outside_h + half / kk[layer])  # solid or air against the wall
                 boundary.append((which.ravel(), g.ravel(), np.zeros(which.size)))
             kind = flow.kind[a][face_index]
             through = (kind == _INLET) | (kind == _OPEN_LOW) | (kind == _OPEN_HIGH)
+            opened = (kind == _OPEN_LOW) | (kind == _OPEN_HIGH)
+            if opened.any():
+                flux_out = sign * rho * cp * u[face_index] * area
+                direct = kk[layer] * area / half
+                # Hybrid scheme: whatever conduction the through-flow has not overtaken.
+                conduct = np.maximum(np.maximum(-flux_out, direct - flux_out / 2.0), 0.0) - np.maximum(-flux_out, 0.0)
+                boundary.append((which[opened], conduct[opened], np.zeros(int(opened.sum()))))
             if through.any():
                 f = sign * rho * cp * u[face_index] * area  # heat capacity flow leaving
                 stream.append((which[through], f[through]))
@@ -610,8 +664,8 @@ def _energy(flow, conductivity, junctions, cell_of_dof, rho, cp, air, nu_t, prev
                 open_area += float(np.broadcast_to(area, through.shape)[through & (kind != _INLET)].sum())
 
     for which, f in stream:
-        # Outflow carries the cell's temperature; inflow arrives at ambient (theta 0).
-        np.add.at(diagonal, which, np.maximum(f, 0.0) + np.minimum(f, 0.0))
+        # Outflow carries the cell's temperature; inflow arrives at ambient (theta 0) and adds nothing.
+        np.add.at(diagonal, which, np.maximum(f, 0.0))
     for which, g, reference in boundary:
         np.add.at(diagonal, which, g)
         np.add.at(rhs, which, g * reference)
@@ -653,17 +707,19 @@ def _energy(flow, conductivity, junctions, cell_of_dof, rho, cp, air, nu_t, prev
     guess[:n_cells] = previous.ravel()
     guess[n_cells:] = cache.get("extra", np.zeros(total - n_cells))
     solution = None
-    if total > 8000:
+    if total > 1500:
+        # Multigrid copes with the jump from copper to air, which defeats simpler preconditioners.
+        residual = rhs - matrix @ guess
+        rows_first = matrix.tocsr()
         for attempt in range(2):
-            if "ilu" not in cache or attempt:
-                lu = spilu(matrix, drop_tol=1e-5, fill_factor=12)
-                cache["ilu"] = LinearOperator(matrix.shape, lu.solve)
+            if "amg" not in cache or cache["age"] >= 25 or attempt:
+                cache["amg"] = pyamg.ruge_stuben_solver(rows_first).aspreconditioner(cycle="V")
                 cache["age"] = 0
-            solution, info = bicgstab(matrix, rhs, x0=guess, rtol=1e-9, maxiter=80, M=cache["ilu"])
+            step, info = bicgstab(rows_first, residual, rtol=1e-3, maxiter=60, M=cache["amg"])
             cache["age"] += 1
             if info == 0:
+                solution = guess + step
                 break
-            solution = None
     if solution is None:
         solution = spsolve(matrix, rhs)
     if not np.all(np.isfinite(solution)):

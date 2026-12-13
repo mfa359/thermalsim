@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+
 import numpy as np
 
 from thermalsim.coldplate import ColdPlate
@@ -9,7 +11,7 @@ from thermalsim.export import write_vtk
 from thermalsim.joule import Current, solve_current
 from thermalsim.materials import Material, default_library
 from thermalsim.mesh import Mesh, build_mesh
-from thermalsim.objects import Block, Component, Fan, Solid
+from thermalsim.objects import Block, Component, Fan, Opening, Solid
 from thermalsim.results import SolveResult
 from thermalsim.solver import face_arrays, solve_model
 
@@ -200,6 +202,86 @@ class Project:
             self.result = self._solve_with_currents(options, ambient, tol, max_iter)
         else:
             self.result = solve_model(self.mesh, **options)
+        return self.result
+
+    def with_air(self, around: float, below: float, above: float) -> Project:
+        """A copy of this project in a cabinet with this much extra air (metres) on each side."""
+        if min(around, below, above) < 0:
+            raise ValueError("The added air must not be negative")
+        shift = (around, around, below)
+
+        def moved(item):
+            item = copy.copy(item)
+            item.origin = tuple(float(v + s) for v, s in zip(item.origin, shift))
+            return item
+
+        def point(values):
+            return tuple(float(v + s) for v, s in zip(values, shift))
+
+        other = copy.copy(self)
+        other.size = (self.size[0] + 2 * around, self.size[1] + 2 * around, self.size[2] + below + above)
+        other.objects = [moved(item) for item in self.objects]
+        other.fans = [moved(item) for item in self.fans]
+        other.refinements = [((point(low), point(high)), cell) for (low, high), cell in self.refinements]
+        other.held = [(name, celsius, None if outside is None else tuple(point(p) for p in outside))
+                      for name, celsius, outside in self.held]
+        other.mesh = other.result = None
+        return other
+
+    def solve_flow(
+        self,
+        *,
+        sides: dict | None = None,
+        turbulence: str = "zero-equation",
+        radiation: bool = True,
+        max_cell: float | None = None,
+        max_iter: int = 600,
+        tol: float = 1e-3,
+        outside_h: float = 0.0,
+        dirichlet_sides: dict[str, float] | None = None,
+        progress=None,
+        stop=None,
+    ) -> SolveResult:
+        """Solve airflow and temperatures together (CFD) inside the cabinet.
+
+        sides maps cabinet faces to 'open', 'wall', 'symmetry' or ('inlet', m/s);
+        faces left out are walls. Without sides every face is open, as for a part
+        standing in a large room. outside_h cools the outside of wall faces where
+        a solid touches them. See thermalsim.cfd for the rest.
+        """
+        from thermalsim import cfd
+
+        if self.currents:
+            raise ValueError("Current paths are not supported with airflow yet")
+        self._validate_network_parts()
+        self.mesh = build_mesh(
+            self.size,
+            self._raster_solids(),
+            self.materials,
+            max_cell=self.max_cell if max_cell is None else max_cell,
+            gravity=self.gravity,
+            refinements=self.refinements,
+        )
+        self.result = None
+        self.result = cfd.solve_flow(
+            self.mesh,
+            sides={side: "open" for side in cfd.SIDES} if sides is None else sides,
+            ambient=self.ambient_c + 273.15,
+            pressure=self.pressure,
+            gravity=self.gravity,
+            fans=self.fans,
+            openings=[item for item in self.objects if isinstance(item, Opening)],
+            components=[item for item in self.objects if isinstance(item, Component)],
+            turbulence=turbulence,
+            radiation=radiation,
+            outside_h=outside_h,
+            side_temperature=_dirichlet_kelvin(dirichlet_sides),
+            sinks=self._coolant_sinks(self.mesh) + self._held_sinks(self.mesh),
+            max_iter=max_iter,
+            tol=tol,
+            progress=progress,
+            stop=stop,
+        )
         return self.result
 
     def _solve_varying_k(self, options, ambient, tol, max_iter):

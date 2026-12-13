@@ -16,6 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
+from thermalsim.cfd import FlowResult
 from thermalsim.projectio import from_dict, to_dict
 from thermalsim.results import ObjectTemperature, SolveResult
 
@@ -44,6 +45,11 @@ def save_session(path: str | Path, state: dict, project=None) -> None:
         if project.result is not None and project.mesh is not None:
             document["result"] = _result_to_dict(project.result)
             arrays["temperature"] = project.result.temperature
+            if isinstance(project.result, FlowResult):
+                flow = project.result
+                document["flow"] = {"history": flow.history, "max_speed": flow.max_speed,
+                                    "air_out_w": flow.air_out_w}
+                arrays.update(velocity=flow.velocity, pressure_field=flow.pressure_field)
             for name in _ARRAYS[1:]:
                 value = getattr(project.mesh, name, None)
                 if value is not None:
@@ -77,7 +83,11 @@ def load_session(path: str | Path) -> tuple[dict, object | None]:
         if document["result"] is not None:
             data = dict(document["result"])
             data["objects"] = {k: ObjectTemperature(**v) for k, v in data["objects"].items()}
-            project.result = SolveResult(temperature=arrays["temperature"], **data)
+            if "flow" in document:
+                project.result = FlowResult(temperature=arrays["temperature"], velocity=arrays["velocity"],
+                                            pressure_field=arrays["pressure_field"], **document["flow"], **data)
+            else:
+                project.result = SolveResult(temperature=arrays["temperature"], **data)
             mesh = types.SimpleNamespace(**{name: arrays.get(name) for name in _ARRAYS[1:]})
             mesh.shape = mesh.object_id.shape
             mesh.sources = project._raster_solids()

@@ -18,13 +18,14 @@ def _pv():
 
 
 def build_scene(plotter, *, edges_mm, ids, names, temperature=None, colours=None, cmap="inferno",
-                cut: float = 1.0, hide: tuple[str, ...] = (), show_edges: bool = False) -> None:
+                cut: float = 1.0, hide: tuple[str, ...] = (), show_edges: bool = False, velocity=None) -> None:
     """Add a voxel model to a plotter.
 
     temperature is a Celsius cell array (NaN in air); without it parts are
     coloured by `colours` (object index -> RGB). cut keeps that fraction of the
     model along y, opening it for a look inside. Parts whose name contains a
-    string in `hide` are left out.
+    string in `hide` are left out. velocity (3, nx, ny, nz) in m/s adds airflow
+    streamlines.
     """
     pv = _pv()
     grid = pv.RectilinearGrid(*edges_mm)
@@ -62,6 +63,31 @@ def build_scene(plotter, *, edges_mm, ids, names, temperature=None, colours=None
                          ambient=0.3, diffuse=0.75, specular=0.25, specular_power=20)
     plotter.add_mesh(body.extract_surface(algorithm="dataset_surface").extract_feature_edges(45),
                      color="#cfd6e4", line_width=1, opacity=0.35)
+    if velocity is not None:
+        _streamlines(plotter, pv, edges_mm, ids, velocity)
+
+
+def _streamlines(plotter, pv, edges_mm, ids, velocity) -> None:
+    grid = pv.RectilinearGrid(*edges_mm)
+    grid.cell_data["v"] = np.stack([v.ravel(order="F") for v in velocity], axis=1)
+    points = grid.cell_data_to_point_data()
+    # Seeds spread evenly through the air.
+    picks = [np.unique(np.linspace(0, n - 1, m).astype(int)) for n, m in zip(ids.shape, (5, 5, 3))]
+    centres = [0.5 * (e[1:] + e[:-1]) for e in edges_mm]
+    seeds = np.array([[centres[0][i], centres[1][j], centres[2][k]]
+                      for i in picks[0] for j in picks[1] for k in picks[2] if ids[i, j, k] < 0])
+    if not len(seeds):
+        return
+    size = float(np.linalg.norm([e[-1] - e[0] for e in edges_mm]))
+    lines = points.streamlines_from_source(pv.PolyData(seeds), vectors="v", integration_direction="both",
+                                           max_length=2.0 * size, max_steps=600)
+    if lines.n_points == 0:
+        return
+    lines["Air speed (m/s)"] = np.linalg.norm(lines["v"], axis=1)
+    plotter.add_mesh(lines.tube(radius=0.0015 * size), scalars="Air speed (m/s)", cmap="cool", opacity=0.85,
+                     scalar_bar_args={"title": "Air speed (m/s)", "color": theme.TEXT, "n_labels": 4, "fmt": "%.2f",
+                                      "vertical": True, "position_x": 0.03, "position_y": 0.18, "height": 0.64,
+                                      "width": 0.05, "title_font_size": 15, "label_font_size": 13})
 
 
 def new_plotter(size):
