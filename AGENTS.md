@@ -1,6 +1,22 @@
 # ThermalSim developer handoff
 
-Start every session by reading PROGRESS.md, README.md and CLAUDE.md, then run
+Start each new main session by checking usage and launching the project
+autosave watcher once from the repository root. Skip this in subagents.
+
+```powershell
+$py = "$env:LOCALAPPDATA\thermalsim\venv\Scripts\python.exe"
+& $py -B tools\quota.py
+Start-Process -FilePath $py -ArgumentList '-B tools\quota.py --watch' -WorkingDirectory $PWD.Path -WindowStyle Hidden
+```
+
+Recheck `& $py -B tools\quota.py` before long jobs and at milestones. If the
+five-hour window reports 85% or more used, update PROGRESS.md immediately,
+save the current work, and avoid starting another long job. The watcher saves
+changed source every five minutes or every 30 seconds above the threshold.
+It exits after 30 minutes without source edits. Quota events are best effort.
+Keep manual milestone saves even if the watcher runs.
+
+Read PROGRESS.md, README.md and CLAUDE.md, then run
 `git status --short --branch` and `git log -3 --oneline`. Treat work in the
 tree as potentially newer than the last milestone. Keep work already present.
 

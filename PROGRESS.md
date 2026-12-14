@@ -22,6 +22,20 @@ Focus: **chip packaging and small boards.** Each milestone is a git commit.
 
 ## Start here next session
 
+Latest local milestone 7a00293 delivered Studio. After that the owner
+requested automatic saves, continuity after clearing chat and a fresh run
+after the 5h usage window resets. Windows task ThermalSim-Resume-1797268883
+was registered for one fresh CLI run at 01:23 MYT on 15 Dec 2026. Do not
+duplicate it. The task output goes to checkpoints/resume-1797268883.md.
+Use tools/quota.py as in AGENTS.md. It reads only current-thread rate-limit
+metadata and saves ZIPs locally. No automatic pushes or deletions.
+
+First implement Studio recovery of unsaved edits in a separate app-local
+recovery file with restore prompt and tests. This was promised and remains
+pending at 96% usage. Next support attaching parametric heat sinks and pads
+to KiCad or package thermal objects. Test the GUI with tools/studio_check.py.
+Keep working from disk if no chat history is available.
+
 2026-12-14. Read AGENTS.md first. The owner wants modular CAD and electronics
 cooling developed together. Qt 6 alongside the existing app is the approved
 direction. No size constraint. Preserve both launchers and the Python API.
