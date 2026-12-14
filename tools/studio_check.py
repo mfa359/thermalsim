@@ -3,8 +3,11 @@ import sys
 import time
 import traceback
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from PySide6 import QtCore, QtWidgets as W
+from thermalsim import projectio
 from thermalsim.studio.window import Studio
 from thermalsim.studio.document import Document
 from thermalsim.assembly import Assembly, part
@@ -23,7 +26,8 @@ def main():
     W.QMessageBox.warning = lambda parent, title, text, *args: errors.append(text)
     app = W.QApplication([])
     app.setStyle("Fusion")
-    window = Studio()
+    recovery = TemporaryDirectory(dir=out)
+    window = Studio(recovery_dir=recovery.name)
     window.resize(1380, 820)
     window.show()
 
@@ -39,8 +43,29 @@ def main():
 
     def capture(name):
         pump()
-        window.screen().grabWindow(int(window.winId())).save(str(out / f"{name}.png"))
+        assert window.screen().grabWindow(int(window.winId())).save(str(out / f"{name}.png"))
         window.viewport.save_image(out / f"{name}_scene.png")
+
+    def accept_dialog(action, image=None, **edits):
+        def accept():
+            dialog = app.activeModalWidget()
+            try:
+                if isinstance(dialog, W.QMessageBox):
+                    dialog.button(W.QMessageBox.StandardButton.Yes).click()
+                    return
+                for key, value in edits.items():
+                    dialog.inputs[key].setText(str(value))
+                if image:
+                    assert dialog.grab().save(str(out / f"{image}.png"))
+                dialog.accept()
+            except Exception:
+                if dialog:
+                    dialog.reject()
+                raise
+
+        QtCore.QTimer.singleShot(150, accept)
+        action()
+        pump()
 
     pump()
     window.viewport.view("Iso")
@@ -77,6 +102,65 @@ def main():
     assert window.solved_project().result.summary() == project.result.summary()
     assert len(window.model.active) == 4 and window.studies.fields["monitor"].currentData() == "Chip"
     print("reload matches: True")
+
+    # Exercise the real property dialogs, VTK scene and edit history on a public fixture.
+    sample = Path(__file__).resolve().parents[1] / "tests" / "data" / "mini_v7.kicad_pcb"
+    with patch.object(W.QFileDialog, "getOpenFileName", return_value=(str(sample), "")), \
+            patch.object(W.QMessageBox, "information"):
+        window.board()
+    window.select_part("J1")
+    accept_dialog(window.edit, height=1.5, power=0.25)
+    accept_dialog(window.attach, "cooling_dialog", width=12, depth=10, pad=0.2)
+    assert window.chosen() == ["J1 sink"] and "J1 pad" in window.viewport.actors
+    accept_dialog(window.edit, count=5)
+    assert window.mounts[0].count == 5
+    z = window.hardware.measure("J1 sink")["centre"][2]
+    window.select_part("J1")
+    accept_dialog(window.edit, height=2.5)
+    assert abs(window.hardware.measure("J1 sink")["centre"][2] - z - 1) < 1e-7
+    window.pick("J1 sink", "Surface")
+    window.monitor()
+    window.detach()
+    assert "J1 sink" not in window.names()
+    window.step(False)
+    window.step(True)
+    assert not window.mounts
+    window.step(False)
+    window.select_part("J1 sink")
+    window.monitor()
+    window.edges.setChecked(False)
+    capture("cooling")
+    with patch.object(W.QFileDialog, "getSaveFileName", return_value=(str(out / "cooling.json"), "")):
+        window.export_model()
+    assert [obj.name for obj in projectio.load_project(out / "cooling.json").objects] == window.names()
+    with patch.object(W.QFileDialog, "getSaveFileName", return_value=(str(out / "cooling.step"), "")):
+        window.export_design()
+    assert (out / "cooling.step").stat().st_size > 0
+    window.run()
+    pump()
+    row = window.studies.result.cases[0]
+    assert row["converged"] and row["energy_ok"] and row["monitor"] == "J1 sink"
+    assert abs(row["Volume error J1 sink (%)"]) < 1e-5
+    print("linked KiCad", window.statusBar().currentMessage())
+    capture("cooling_result")
+
+    # Simulate an abandoned, unlocked backup without accessing the user's recovery folder.
+    window.recovery.save()
+    abandoned = Path(recovery.name) / "recovery-check.tstudio"
+    abandoned.write_bytes(window.recovery.path.read_bytes())
+    window.load_document(Document())
+    accept_dialog(window.recovery.restore)
+    assert window.path is None and window.isWindowModified()
+    assert window.mounts[0].count == 5 and window.studies.result.cases[0] == row
+    linked = out / "linked.tstudio"
+    window.write_document(linked)
+    assert not abandoned.exists()
+    window.new()
+    window.open_path(linked)
+    assert len(window.source.objects) == 3 and len(window.project.objects) == 5
+    assert window.studies.fields["monitor"].currentData() == "J1 sink"
+    assert window.studies.result.cases[0] == row and window.source.objects[0].copper_map
+    print("recovery and linked reload match: True")
     window.load_document(Document(Assembly([part("Chip", "Box", "silicon", 1, width=10, depth=10, height=3)])))
     window.studies.restore({"mode": "cfd_forced", "cell_mm": 3, "air_mm": 6, "turbulence": "laminar"})
     window.run()
@@ -92,6 +176,7 @@ def main():
     assert window.solved_project().result.converged
     window.setWindowModified(False)
     window.close()
+    recovery.cleanup()
     print("errors:", errors)
     assert not errors
 

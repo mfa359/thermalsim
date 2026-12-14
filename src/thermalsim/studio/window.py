@@ -4,15 +4,17 @@ from __future__ import annotations
 import copy
 import threading
 import traceback
+from dataclasses import replace
 
 from PySide6 import QtCore as C, QtWidgets as W
 
-from thermalsim import compute, studies
+from thermalsim import compute, cooling, studies
 from thermalsim.assembly import Assembly, History, demo
 from thermalsim.cad_thermal import to_project, volume_check
 from thermalsim.studio import forms, layout
 from thermalsim.studio.document import Document
 from thermalsim.studio.files import Files
+from thermalsim.studio.recovery import Recovery
 
 
 class SolveThread(C.QThread):
@@ -28,7 +30,7 @@ class SolveThread(C.QThread):
         try:
             project = self.source or to_project(self.model)
             self.result = studies.run(project, self.settings, progress=self.progress.emit, stop=self.stop.is_set)
-            if self.result.project and not self.source:
+            if self.result.project and self.model.active:
                 errors = volume_check(self.model, self.result.project)
                 last = next(row for row in reversed(self.result.cases) if "peak_c" in row)
                 for name, error in errors.items():
@@ -39,8 +41,9 @@ class SolveThread(C.QThread):
 
 
 class Studio(W.QMainWindow, Files):
-    def __init__(self):
+    def __init__(self, recovery_dir=None):
         super().__init__()
+        self.recovery = Recovery(self, recovery_dir)
         self.worker = None
         self.path = None
         self.source = None
@@ -69,20 +72,23 @@ class Studio(W.QMainWindow, Files):
 
     def dirty(self):
         self.setWindowModified(True)
+        self.recovery.schedule()
 
     def closeEvent(self, event):
         if self.worker:
             event.ignore()
             self.statusBar().showMessage("Stop the running study before closing.")
         elif self.guard(self.discard_ok):
+            self.recovery.clear()
             self.viewport.widget.Finalize()
             event.accept()
         else:
             event.ignore()
 
     def load_document(self, doc, path=None):
+        self.set_source(doc.source, doc.mounts)
         self.history = History(doc.model)
-        self.source, self.path = doc.source, path
+        self.path = path
         self.source_undo, self.source_redo = [], []
         self.solved_settings = doc.solved_settings
         self.hidden.clear()
@@ -94,14 +100,23 @@ class Studio(W.QMainWindow, Files):
             self.studies.set_progress("Showing previous results. Run again to apply the edited setup.")
         self.setWindowModified(False)
         self.viewport.view("Iso")
+        self.recovery.clear()
 
     def populate(self):
         self.tree.clear()
         self.properties.setText("Double-click a part to edit. Select two parts with Ctrl to measure clearance.")
         if self.source:
-            self.studies.set_project(self.source)
+            self.properties.setText("Select a component or exposed package block and choose Add part → Attach cooling.")
+            self.studies.set_project(self.project)
+            linked = {m.target: m.names for m in self.mounts}
             for obj in self.source.objects:
-                self.tree.addTopLevelItem(W.QTreeWidgetItem([obj.name, f"{obj.power:.3g}"]))
+                node = W.QTreeWidgetItem([obj.name, f"{obj.power:.3g}"])
+                self.tree.addTopLevelItem(node)
+                for name in linked.get(obj.name, ()):
+                    child = W.QTreeWidgetItem([name, "0"])
+                    child.setToolTip(0, f"Double-click to edit cooling on {obj.name}")
+                    node.addChild(child)
+                node.setExpanded(bool(node.childCount()))
             self.design_dock.setWindowTitle("THERMAL MODEL")
         else:
             self.studies.set_objects(self.model.active)
@@ -119,17 +134,19 @@ class Studio(W.QMainWindow, Files):
         self.hidden.intersection_update(self.names())
 
     def names(self):
-        return [o.name for o in self.source.objects] if self.source else list(self.model.active)
+        return [o.name for o in self.project.objects] if self.source else list(self.model.active)
 
     def selection_info(self):
         node = self.tree.currentItem()
         if node is None or not node.isSelected():
             raise ValueError("Select a part or a feature in the model tree.")
-        if node.parent():
+        if node.parent() and not self.source:
             return node.parent().text(0), node.parent().indexOfChild(node)
         return node.text(0), None
 
     def chosen(self):
+        if self.source:
+            return [node.text(0) for node in self.tree.selectedItems()]
         return list(dict.fromkeys((node.parent() or node).text(0) for node in self.tree.selectedItems()))
 
     def selection(self):
@@ -144,9 +161,11 @@ class Studio(W.QMainWindow, Files):
             return
         name = names[0]
         if self.source:
-            obj = next(o for o in self.source.objects if o.name == name)
+            obj = next(o for o in self.project.objects if o.name == name)
             size, material, power = [v * 1000 for v in obj.size], obj.material, obj.power
             extra = "Detailed copper map" if getattr(obj, "copper_map", None) else ""
+            if self.hardware and name in self.hardware.active:
+                extra = f"Linked cooling    ·    {self.hardware.measure(name)['mass_g']:.4g} g"
         else:
             spec, info = self.model.specs[name], self.model.measure(name)
             size, material, power = info["size"], spec["material"], spec["power"]
@@ -154,21 +173,32 @@ class Studio(W.QMainWindow, Files):
         dims = " × ".join(f"{v:.4g}" for v in size)
         self.properties.setText(f"{name}\n{material}    ·    {power:g} W\n{dims} mm\n{extra}")
 
+    def select_part(self, name):
+        flags = C.Qt.MatchFlag.MatchExactly
+        if self.source:
+            flags |= C.Qt.MatchFlag.MatchRecursive
+        matches = self.tree.findItems(name, flags)
+        if matches:
+            self.tree.setCurrentItem(matches[0])
+
     def pick(self, name, text):
         if not self.worker:
-            for i in range(self.tree.topLevelItemCount()):
-                node = self.tree.topLevelItem(i)
-                if node.text(0) == name:
-                    self.tree.setCurrentItem(node)
-                    break
+            self.select_part(name)
         self.statusBar().showMessage(f"{name}     {text}")
 
     def context(self, point):
         if not self.chosen():
             return
         menu = W.QMenu(self)
-        for label, action in (("Edit…", self.edit), ("Monitor in study", self.monitor), ("Hide", self.hide_parts),
-                              ("Isolate", self.isolate), ("Suppress / resume", self.suppress), ("Delete", self.remove)):
+        actions = [("Edit…", self.edit), ("Monitor in study", self.monitor), ("Hide", self.hide_parts),
+                   ("Isolate", self.isolate)]
+        if self.source:
+            actions.append(("Attach or edit cooling…", self.attach))
+            if self.selected_mount():
+                actions.append(("Remove cooling", self.detach))
+        else:
+            actions.extend([("Suppress / resume", self.suppress), ("Delete", self.remove)])
+        for label, action in actions:
             menu.addAction(label).triggered.connect(lambda _, fn=action: self.guard(fn))
         menu.exec(self.tree.viewport().mapToGlobal(point))
 
@@ -188,11 +218,45 @@ class Studio(W.QMainWindow, Files):
         self.history.apply(parts)
         self.updated()
 
-    def change_source(self, project):
-        self.source_undo = self.source_undo[-24:] + [self.source]
+    def set_source(self, source, mounts):
+        # Rebuild before changing any live state. A collision must leave the
+        # current project, its solved result and both history stacks intact.
+        hardware, project = cooling.build(source, mounts) if mounts else (None, source)
+        self.source, self.mounts = source, mounts
+        self.hardware, self.project = hardware, project
+
+    def change_source(self, project, mounts=None):
+        previous = self.source, self.mounts
+        self.set_source(project, self.mounts if mounts is None else tuple(mounts))
+        self.source_undo = self.source_undo[-24:] + [previous]
         self.source_redo.clear()
-        self.source = project
         self.updated()
+
+    def selected_mount(self):
+        name, _ = self.selection_info()
+        return next((m for m in self.mounts if m.target == name or name in m.names), None)
+
+    def update_mount(self, mount):
+        mounts = {m.target: m for m in self.mounts}
+        mounts[mount.target] = mount
+        self.change_source(self.source, mounts.values())
+        self.select_part(mount.names[-1])
+
+    def attach(self):
+        if not self.source:
+            raise ValueError("Open a KiCad board or package first. For an assembly, add a Fin sink and a Mate.")
+        current = self.selected_mount()
+        if current is None:
+            current = cooling.Mount(self.selection_info()[0])
+
+        forms.edit_cooling(self, self.source, current, self.update_mount)
+
+    def detach(self):
+        mount = self.selected_mount()
+        if not mount:
+            raise ValueError("Select a component with linked cooling, its pad or its sink.")
+        self.change_source(self.source, [m for m in self.mounts if m != mount])
+        self.select_part(mount.target)
 
     def updated(self):
         self.solved_settings = {}
@@ -207,8 +271,10 @@ class Studio(W.QMainWindow, Files):
                 src, dst = dst, src
             if not src:
                 return
-            dst.append(self.source)
-            self.source = src.pop()
+            previous = self.source, self.mounts
+            self.set_source(*src[-1])
+            dst.append(previous)
+            src.pop()
         else:
             if not (self.history.redo_stack if redo else self.history.undo_stack):
                 return
@@ -239,6 +305,8 @@ class Studio(W.QMainWindow, Files):
     def edit(self):
         name, index = self.selection_info()
         if self.source:
+            if self.hardware and name in self.hardware.active:
+                return self.attach()
             i = next(i for i, o in enumerate(self.source.objects) if o.name == name)
             obj = forms.edit_model_object(self, self.source, self.source.objects[i])
             if obj:
@@ -247,6 +315,7 @@ class Studio(W.QMainWindow, Files):
                 project.objects[i] = obj
                 project.result = project.mesh = None
                 self.change_source(project)
+                self.select_part(name)
             return
         parts = copy.deepcopy(self.model.parts)
         i = list(self.model.specs).index(name)
@@ -277,8 +346,14 @@ class Studio(W.QMainWindow, Files):
         self.change(parts)
 
     def remove(self):
-        self.require_cad()
         name, index = self.selection_info()
+        if self.hardware and name in self.hardware.active:
+            mount = self.selected_mount()
+            if mount.pad and mount.sink:
+                remaining = replace(mount, pad=0) if name == mount.names[0] else replace(mount, sink=False)
+                return self.update_mount(remaining)
+            return self.detach()
+        self.require_cad()
         parts = copy.deepcopy(self.model.parts)
         i = list(self.model.specs).index(name)
         if index is None:
@@ -344,7 +419,7 @@ class Studio(W.QMainWindow, Files):
         if not (self.source or self.model.active):
             raise ValueError("Create parts or open a model before running.")
         self.running_settings = self.studies.state()
-        self.worker = SolveThread(self.model, self.source, settings)
+        self.worker = SolveThread(self.hardware or self.model, self.project, settings)
         self.worker.progress.connect(self.studies.set_progress)
         self.worker.finished.connect(self.finished)
         self.busy(True)
@@ -415,7 +490,7 @@ class Studio(W.QMainWindow, Files):
         self.cut.setEnabled(not design and self.axis.currentIndex() > 0)
         self.lines.setEnabled(not design and self.field.count() > 2)
         if design:
-            self.viewport.design(self.model, self.source, hidden=self.hidden, fit=fit, edges=self.edges.isChecked())
+            self.viewport.design(self.model, self.project, hidden=self.hidden, fit=fit, edges=self.edges.isChecked())
             self.viewport.select(self.chosen())
             self.statusBar().showMessage(f"{len(self.names())} parts    •    Click to select    •    Drag to orbit    •    F to fit")
         else:

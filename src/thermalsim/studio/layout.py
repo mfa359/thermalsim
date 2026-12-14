@@ -78,11 +78,13 @@ def build(ui):
     edit = command("Edit", ui.edit, "F2")
     remove = command("Delete", ui.remove, "Del")
     group("Edit", [undo, redo, edit, command("Suppress / resume operation", ui.suppress), remove])
-    parts = group("Part", [command(k, lambda key=k: ui.add_part(key)) for k in ft_parts()] + [None, cad])
+    attach = command("Attach cooling…", ui.attach)
+    parts = group("Part", [command(k, lambda key=k: ui.add_part(key)) for k in ft_parts()] + [None, attach, cad])
     ops = group("Feature", [command(k, lambda key=k: ui.add_op(key)) for k in features.OPERATIONS])
     inspect = group("Inspect", [command("Mass and dimensions", ui.measure), command("Clearance of two parts", ui.distance),
                                 command("Check interferences", ui.collisions), command("Study report", ui.report)])
-    group("Simulation", [package, board, project, command("Run study", ui.run, "F5"),
+    group("Simulation", [package, board, project, attach, command("Remove cooling", ui.detach),
+                         command("Run study", ui.run, "F5"),
                          command("CPU usage…", ui.resources)])
     view = group("View", [command(k, lambda key=k: ui.viewport.view(key)) for k in VIEWS] +
                  [command("Fit", lambda: ui.viewport.view("Fit"), "F"), None,

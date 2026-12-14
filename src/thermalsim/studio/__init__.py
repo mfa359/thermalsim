@@ -9,9 +9,12 @@ def main():
     from thermalsim.studio.window import Studio
 
     app = QApplication(sys.argv)
+    app.setApplicationName("ThermalSim")
     app.setStyle("Fusion")
     window = Studio()
     window.showMaximized()
     if len(sys.argv) > 1:
         window.guard(lambda: window.open_path(Path(sys.argv[1])))
+    else:
+        window.guard(window.recovery.restore)
     return app.exec()

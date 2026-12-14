@@ -33,6 +33,15 @@ one layer of cells. CFD adds speed, pressure and streamline views.
   a package, KiCad, IDF, classic project or surface mesh. Assign materials,
   power and contact resistance by double-clicking an object. KiCad component
   heights are editable. A CSV with columns `name,power_w` sets multiple powers.
+* **Attach cooling** links a finned heat sink, a pad or both to a thermal
+  object. Open a KiCad board or **Package on board**, select a component or
+  an exposed layer such as `U1.mold` on a QFN, then choose **Add part →
+  Attach cooling**. Enter dimensions in mm. On KiCad boards, check the body
+  height and assign power before solving. The hardware follows height edits.
+  Double-click either child to change the attachment. Delete removes the
+  selected child. **Simulation → Remove cooling** removes the whole attachment.
+  **Export design** exports the attached hardware alone. Project JSON includes
+  the combined geometry. Save a `.tstudio` workspace to keep the editable links.
 * **Analysis** supports steady or transient thermal and CFD studies, fixed
   convection, cold bottom, forced air, fans, enclosures, vents, local mesh
   controls and steady DC loss in a conductor. Vary mesh size, part power, air
@@ -43,6 +52,11 @@ one layer of cells. CFD adds speed, pressure and streamline views.
   `.tsim` for classic projects. Studio imports the thermal model from a solved
   classic project. Export STEP, STL, BREP, an SVG reference drawing, a CSV
   bill of materials, PNG, VTK, project JSON, cases or temperature histories.
+* **Recovery** writes an app-local copy about 30 seconds after an edit. If
+  Studio exits unexpectedly, launch it without a file argument. Choose **Yes**
+  to restore an untitled copy, **Cancel** to defer, or **Discard** to delete
+  that backup. Save the recovered workspace to a location you choose. Edits
+  since the last recovery write can be lost.
 
 Studio is under development. Bounding-face placements and editable coordinates
 do not provide a general constraint solver. SVG sheets are independently fitted
@@ -87,6 +101,19 @@ die = Die(width=4, depth=4, thickness=0.2, power=1.5)   # millimetres and watts
 package = catalog.make("QFN", preset="7x7-48", die=die)
 print(jedec.characterise(package))                       # K/W
 catalog.to_step(package, "qfn.step")                     # 3D CAD
+```
+
+Use `Mount` to link cooling hardware to a package on a test board. Dimensions are in millimetres.
+
+```python
+from thermalsim import catalog, jedec
+from thermalsim.cooling import Mount, build
+
+board = jedec.board_model(catalog.make("QFN"), cell=1)
+mount = Mount("U1.mold", width=15, depth=12, pad=0.25)
+hardware, combined = build(board, [mount])
+print(combined.solve(convection=("fixed", 20), radiation=False).summary())
+hardware.export("cooling.step")
 ```
 
 Modelling your own parts (millimetres):
@@ -140,6 +167,12 @@ air as well.
 - Material values are typical handbook figures, not Ansys Granta data.
 - theta-JC assumes a perfect cold surface.
 - Curved CAD surfaces become stair steps on the grid.
+- Attached cooling is centred on the top of a rectangular package block or
+  the outward face of a KiCad component. The pad spans the shared footprint.
+  Contact resistance applies at each pad interface or the direct sink contact.
+  Collision checks reserve the full fin envelope, including gaps. The air
+  domain can grow to leave 1 mm around new hardware unless the model has a
+  fan or vent. Check the actual clearances and air domain for your study.
 - 2D results run hotter than 3D, since heat cannot spread into the page.
 - SolidWorks, Parasolid, CATIA and Inventor files cannot be read: export STEP.
 

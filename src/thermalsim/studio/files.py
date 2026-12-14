@@ -53,13 +53,19 @@ class Files:
             return True
         return False
 
+    def current_document(self):
+        return Document(self.model, self.source, self.studies.state(), self.studies.result,
+                        self.solved_settings, self.mounts)
+
     def write_document(self, path):
-        Document(self.model, self.source, self.studies.state(), self.studies.result,
-                 self.solved_settings).save(path)
+        if path == self.recovery.path:
+            raise ValueError("Choose a workspace outside the recovery folder.")
+        self.current_document().save(path)
         self.path = path
         self.setWindowModified(False)
         self.title()
         self.statusBar().showMessage(f"Saved {path.name}")
+        self.recovery.clear()
 
     def import_cad(self):
         self.require_cad()
@@ -149,11 +155,14 @@ class Files:
             self.change(parts)
 
     def export_design(self):
-        self.require_cad()
-        path, _ = W.QFileDialog.getSaveFileName(self, "Export active parts", "assembly",
+        if not self.hardware:
+            self.require_cad()
+        title, name = ("Export attached cooling hardware only", "cooling") if self.hardware else (
+            "Export active parts", "assembly")
+        path, _ = W.QFileDialog.getSaveFileName(self, title, name,
             "STEP assembly (*.step);;Drawing sheet (*.svg);;Bill of materials (*.csv);;STL (*.stl);;BREP (*.brep)")
         if path:
-            self.model.export(path)
+            (self.hardware or self.model).export(path)
             self.statusBar().showMessage(f"Exported {Path(path).name}")
 
     def export_image(self):
@@ -169,7 +178,7 @@ class Files:
 
     def export_model(self):
         from thermalsim.cad_thermal import to_project
-        project = self.source or to_project(self.model)
+        project = self.project or to_project(self.model)
         path, _ = W.QFileDialog.getSaveFileName(self, "Export base project", "model.json", "Project (*.json)")
         if path:
             projectio.save_project(project, path)

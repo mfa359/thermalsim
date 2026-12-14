@@ -34,18 +34,23 @@ def to_project(assembly: Assembly, *, cell_mm=2, ambient=25, margin_mm=5):
     size = (maximum - minimum + margin + margin_mm) * MM
     model = Project(tuple(size), name="Assembly", ambient_c=ambient, max_cell=cell_mm * MM)
     model.materials.update(assembly.materials)
+    add_solids(model, assembly, margin - minimum)
+    return model
+
+
+def add_solids(model, assembly, offset_mm=None):
+    """Append exact parts to an existing cabinet, retaining its materials and frame."""
     for name, body in assembly.active.items():
         spec = assembly.specs[name]
         # Compute planes before translating. Coordinates are relative to this body's lower bound.
         planes = _planes(body, body.bounds()[0])
-        moved = body.translate(*(margin - minimum))
+        moved = body if offset_mm is None else body.translate(*offset_mm)
         solid = moved.to_solid(name, spec["material"], power=spec["power"], contact_resistance=spec["contact"])
         solid.grid_planes = planes
         model.add(solid)
         if spec["cell"] > 0:
             top = tuple(a + b for a, b in zip(solid.origin, solid.size))
             model.refine((solid.origin, top), spec["cell"] * MM)
-    return model
 
 
 def volume_check(assembly, project):

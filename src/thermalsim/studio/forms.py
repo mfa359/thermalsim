@@ -150,6 +150,54 @@ def package_dialog(parent):
     return None
 
 
+def edit_cooling(parent, project, mount, apply):
+    from dataclasses import replace
+    from thermalsim.cooling import mounting_face
+
+    host, direction = mounting_face(project, mount.target)
+    side = "underside" if direction < 0 else "top"
+    dialog = Editor(parent, f"Cooling   /   {host.name}   ·   {side}   ·   mm")
+    options = ["Heat sink and pad", "Heat sink only", "Pad only"]
+    index = 2 if not mount.sink else 0 if mount.pad else 1
+    kind = dialog.field("kind", "Hardware", options[index], options)
+    materials = sorted(project.materials)
+    dialog.field("pad", "Pad thickness", mount.pad or 0.25)
+    dialog.field("pad_material", "Pad material", mount.pad_material, materials)
+    dialog.field("contact", "Contact R (m² K/W)", mount.contact)
+    dialog.field("material", "Sink material", mount.material, materials)
+    fields = {k: v for k, v in ft.PARTS["Fin sink"].items() if k not in ft.XYZ}
+    for key, field in fields.items():
+        dialog.field(key, "Fin height" if key == "height" else field.label, getattr(mount, key))
+
+    def refresh():
+        for key in ("pad", "pad_material"):
+            dialog.form.setRowVisible(dialog.inputs[key], kind.currentIndex() != 1)
+        for key in ("material", *fields):
+            dialog.form.setRowVisible(dialog.inputs[key], kind.currentIndex() != 2)
+        dialog.adjustSize()
+
+    dialog.finish("Centred on the selected face. A pad fits the shared footprint. "
+                  "Contact R applies at each pad interface or at the bare sink base. Fins run along Y.")
+    kind.currentIndexChanged.connect(refresh)
+    refresh()
+    while dialog.exec():
+        try:
+            values = dialog.values()
+            pad = float(values["pad"]) if kind.currentIndex() != 1 else 0
+            if kind.currentIndex() != 1 and pad <= 0:
+                raise ValueError("Enter a positive pad thickness.")
+            sink = kind.currentIndex() != 2
+            dimensions = {}
+            if sink:
+                spec = ft.feature("Fin sink", **{k: values[k] for k in fields})
+                dimensions = {k: spec[k] for k in fields}
+            apply(replace(mount, pad=pad, sink=sink, pad_material=values["pad_material"],
+                          contact=float(values["contact"]), material=values["material"], **dimensions))
+            return
+        except ValueError as error:
+            W.QMessageBox.warning(dialog, "Check cooling hardware", str(error))
+
+
 def edit_model_object(parent, project, obj):
     import copy
     import math

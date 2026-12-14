@@ -17,29 +17,38 @@ Focus: **chip packaging and small boards.** Each milestone is a git commit.
 - [x] Live VTK viewport, presets, fit, pick, isolate, sections and airflow streamlines
 - [x] Local PCB copper maps, 11 study modes, sweeps, monitors and trace export
 - [x] Thermal storage balance, transient CFD completion, contact and vent corrections
+- [x] Studio recovery of unsaved work and editable heat sinks and pads on thermal objects
 - [ ] Validation against a measured or Icepak-simulated package
 - [ ] Code review of the solver, mesher and package templates
 
 ## Start here next session
 
-Latest local milestone 7a00293 delivered Studio. After that the owner
-requested automatic saves, continuity after clearing chat and a fresh run
-after the 5h usage window resets. Windows task ThermalSim-Resume-1797268883
-was registered for one fresh CLI run at 01:23 MYT on 15 Dec 2026. Do not
-duplicate it. The task output goes to checkpoints/resume-1797268883.md.
-Use tools/quota.py as in AGENTS.md. It reads only current-thread rate-limit
-metadata and saves ZIPs locally. No automatic pushes or deletions.
+2026-12-15. Read AGENTS.md first. The one-shot Windows resume task ran at
+01:23 MYT and finished. No new task is needed to continue on a different PC.
+Use tools/quota.py for local source ZIPs and keep both desktops and the Python API.
+The owner wants modular CAD and electronics cooling developed together.
 
-First implement Studio recovery of unsaved edits in a separate app-local
-recovery file with restore prompt and tests. This was promised and remains
-pending at 96% usage. Next support attaching parametric heat sinks and pads
-to KiCad or package thermal objects. Test the GUI with tools/studio_check.py.
-Keep working from disk if no chat history is available.
+**Cross-PC handoff.** The Studio recovery and linked cooling changes are
+included in this revision. The 19 recovery and cooling tests passed again
+before handoff. The source matched the local linked-cooling checkpoint.
+On a new PC follow “Setting up on another PC” below. In a clean existing
+clone on master, use `git pull --ff-only origin master` and rerun setup.ps1
+to install Qt. Private workspaces, recovery copies, scheduled tasks and
+local checkpoints stay on the original computer.
 
-2026-12-14. Read AGENTS.md first. The owner wants modular CAD and electronics
-cooling developed together. Qt 6 alongside the existing app is the approved
-direction. No size constraint. Preserve both launchers and the Python API.
-Keep automatic local milestones and this handoff current. No remote push requested.
+Completed the promised Studio recovery and linked cooling milestone after
+5b2b71f. Studio writes a separate .tstudio copy under Qt AppLocalDataLocation
+in Studio/recovery about 30 seconds after the first unsaved edit. The copy
+includes the solved field. A per-window lock protects other running sessions.
+Launching without a file argument offers recovery as modified Untitled.
+Recovery writes currently run on the UI thread. Profile large CFD workspaces
+before deciding whether to move compression off that thread.
+
+For the next CAD and thermal milestone, extend the centred mounting rule to
+selectable faces and offsets with explicit contact-area checks. Keep the
+current centred defaults when loading existing mounts. Partial contact and
+clearance between individual fins need validation. Package measurements or
+an Icepak reference are still needed for physical validation.
 
 Studio launches via **Start ThermalSim Studio.bat**. Qt Essentials is installed
 in this PC's existing virtual environment. A fresh machine needs setup.ps1.
@@ -48,14 +57,30 @@ Run these in PowerShell from the repo root to check the milestone.
 ```powershell
 $py = "$env:LOCALAPPDATA\thermalsim\venv\Scripts\python.exe"
 & $py -B -m pytest tests -q -rs -p no:cacheprovider -W ignore
+& $py -B -m pytest tests/test_gui.py -q -rs -p no:cacheprovider
 & $py -B -u tools\studio_check.py "$env:TEMP\thermalsim-studio-check"
 ```
 
-206 tests passed with Windows GUI access. Inside a restricted sandbox, two Tk
-tests can skip due to Tcl initialisation. Studio check observed "errors: []"
-and "reload matches: True", with thermal and forced laminar CFD both converging.
-The default demo gives a 56.65 °C chip peak at 3 W, 25 °C ambient and a 2 mm
-maximum cell. This is a software regression reference, not measured data.
+Verification on 15 Dec 2026 covered 225 distinct tests. The full sandbox run
+passed 223 and skipped two Tk tests for lack of a display. All three tests in
+test_gui.py passed with Windows GUI access, including those two. The separate
+classic screenshot script could not launch because the approval request failed.
+To repeat it with desktop access, create `$env:TEMP\thermalsim-shots` and run
+`& $py -B -u tools\gui_check.py "$env:TEMP\thermalsim-shots"`.
+
+Studio check reported "errors: []", "reload matches: True" and "recovery and
+linked reload match: True". Inspected the dialog, 3D scene and results views.
+The original 3 W demo reached 56.65 °C and forced laminar CFD converged.
+The mini_v7 KiCad test with 0.25 W on J1, 2.5 mm body, 0.2 mm pad and five fins
+reached 54.65 °C at J1 on 67,200 cells. The check also exports STEP and JSON.
+
+QFN regression in tests/test_cooling.py uses 0.8 W at 25 °C, fixed h of
+20 W/m²K, radiation off and a 0.25 mm TIM pad on U1.mold. The 15 × 12 mm
+sink has a 1.5 mm base and six 0.8 × 6 mm fins running along Y. With 4 mm
+global and 1 mm local cells, peak active temperatures were 43.51 °C bare
+and 39.66 °C cooled. Repeating at 2 and 0.5 mm gave 42.67 and 39.21 °C.
+All four cases converged with absolute power imbalance below 2e-11 W.
+These are mesh-sensitive software comparisons without measured validation.
 
 Code map and next engineering work
 
@@ -63,14 +88,23 @@ Code map and next engineering work
   sketcher.py edits profile vertices. cad_thermal.py preserves axial planes.
   drawing.py exports reference views. Next extend geometric constraints, selectable
   faces and drawing dimension annotations. Mates currently use bounding faces.
-* studio/ contains Qt UI, document I/O, viewport and controller. studies.py and
-  study_panel.py handle solves. Studio opens classic models as thermal inputs.
-  A future goal is editable cooling hardware attached directly to KiCad parts.
+* studio/ contains Qt UI, document I/O, recovery, viewport and controller.
+  studies.py and study_panel.py handle solves. Studio opens classic models
+  as thermal inputs. Version 1 workspaces still load. Only workspaces with
+  mounts need Studio format 2 so older releases cannot silently omit a sink.
+* cooling.py rebuilds hardware in mm and a combined Project in metres from
+  an unchanged source and Mount records. KiCad bodies mount outwards, package
+  blocks on +Z. Collision checks reserve the full fin envelope. Cabinet growth
+  leaves 1 mm of air around hardware unless a fan or opening fixes the domain.
+  Thermal JSON includes generated solids. Exact export includes hardware alone.
 * copper_map.py handles local material transfer. PCB outlines are rectangular,
   vias assume 25 µm plating and copper is homogenized on each thermal cell.
 * Keep exact CAD and calculations independent of Qt. Relevant GitHub examples
   informed the design without copied code, including Kitware/VTK's Qt widget,
   CadQuery/CQ-editor's object tree and ansys/pyaedt-examples' component_3d study.
+  For this milestone reviewed [CadQuery assembly placement](https://github.com/CadQuery/cadquery/blob/master/doc/primer.rst)
+  and the [PyAEDT Icepak PCB examples](https://github.com/ansys/pyaedt-examples/blob/main/examples/aedt/icepak/index.rst).
+  No external code or data was imported.
 
 Open:
 1. k-epsilon does not converge for natural convection on the default FCBGA
