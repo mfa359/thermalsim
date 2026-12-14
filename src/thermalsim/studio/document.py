@@ -24,7 +24,13 @@ class Document:
                      source=to_dict(self.source) if self.source else None, solved_settings=self.solved_settings)
         if self.mounts:
             # Older readers must not silently drop hardware and solve the bare board.
-            state.update(studio=2, mounts=[asdict(m) for m in self.mounts])
+            positioned = any(m.face != "auto" or m.offset_u or m.offset_v for m in self.mounts)
+            records = [asdict(m) for m in self.mounts]
+            if not positioned:
+                for record in records:
+                    for field_name in ("face", "offset_u", "offset_v"):
+                        del record[field_name]
+            state.update(studio=3 if positioned else 2, mounts=records)
         if self.result:
             state.update(cases=self.result.cases, cancelled=self.result.cancelled)
         save_session(path, state, self.result.project if self.result else None)
@@ -32,11 +38,11 @@ class Document:
     @classmethod
     def load(cls, path):
         state, project = load_session(path)
-        if state.get("studio") not in (1, 2):
+        if state.get("studio") not in (1, 2, 3):
             raise ValueError("Choose a ThermalSim Studio workspace (.tstudio). Import classic projects from File.")
         model = Assembly(state["parts"])
         source = from_dict(state["source"]) if state["source"] else None
-        mounts = tuple(Mount(**m) for m in state["mounts"]) if state["studio"] == 2 else ()
+        mounts = tuple(Mount(**m) for m in state["mounts"]) if state["studio"] >= 2 else ()
         if mounts and source is None:
             raise ValueError("Cooling attachments require a thermal model.")
         result = None

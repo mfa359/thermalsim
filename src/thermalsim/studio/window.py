@@ -14,21 +14,28 @@ from thermalsim.cad_thermal import to_project, volume_check
 from thermalsim.studio import forms, layout
 from thermalsim.studio.document import Document
 from thermalsim.studio.files import Files
+from thermalsim.studio.inspection import ContactDialog, MeshPanel
 from thermalsim.studio.recovery import Recovery
 
 
 class SolveThread(C.QThread):
     progress = C.Signal(str)
 
-    def __init__(self, model, source, settings):
+    def __init__(self, model, source, settings, *, preview=False):
         super().__init__()
         self.model, self.source, self.settings = model, source, settings
+        self.preview = preview
         self.stop = threading.Event()
         self.result = self.error = None
 
     def run(self):
         try:
             project = self.source or to_project(self.model)
+            if self.preview:
+                from thermalsim.mesh_report import inspect_mesh
+                if not self.stop.is_set():
+                    self.result = inspect_mesh(studies.preview_project(project, self.settings))
+                return
             self.result = studies.run(project, self.settings, progress=self.progress.emit, stop=self.stop.is_set)
             if self.result.project and self.model.active:
                 errors = volume_check(self.model, self.result.project)
@@ -51,7 +58,10 @@ class Studio(W.QMainWindow, Files):
         self.history = History()
         self.source_undo, self.source_redo = [], []
         self.solved_settings = {}
+        self.interface_row = None
         layout.build(self)
+        self.mesh_panel = MeshPanel()
+        self.mesh_panel.selected.connect(self.select_part)
         compute.set_resources(75)
         self.load_document(Document(Assembly(demo()), settings={"monitor": "Chip"}))
 
@@ -166,6 +176,11 @@ class Studio(W.QMainWindow, Files):
             extra = "Detailed copper map" if getattr(obj, "copper_map", None) else ""
             if self.hardware and name in self.hardware.active:
                 extra = f"Linked cooling    ·    {self.hardware.measure(name)['mass_g']:.4g} g"
+            mount = next((m for m in self.mounts if name in m.names or name == m.target), None)
+            if mount:
+                footprint = cooling.footprint(self.source, mount)
+                extra += (f"\n{footprint.face.upper()} contact    {footprint.area_mm2:.5g} mm²"
+                          f"   ·   {100 * footprint.coverage:.1f}% of face")
         else:
             spec, info = self.model.specs[name], self.model.measure(name)
             size, material, power = info["size"], spec["material"], spec["power"]
@@ -412,14 +427,17 @@ class Studio(W.QMainWindow, Files):
             n, _ = compute.set_resources(share)
             self.statusBar().showMessage(f"Up to {n} Numba threads")
 
-    def run(self):
+    def check_mesh(self):
+        self.run(preview=True)
+
+    def run(self, *, preview=False):
         if self.worker:
             return
         settings = self.studies.settings()
         if not (self.source or self.model.active):
             raise ValueError("Create parts or open a model before running.")
         self.running_settings = self.studies.state()
-        self.worker = SolveThread(self.hardware or self.model, self.project, settings)
+        self.worker = SolveThread(self.hardware or self.model, self.project, settings, preview=preview)
         self.worker.progress.connect(self.studies.set_progress)
         self.worker.finished.connect(self.finished)
         self.busy(True)
@@ -435,7 +453,7 @@ class Studio(W.QMainWindow, Files):
     def stop(self):
         if self.worker:
             self.worker.stop.set()
-            self.studies.set_progress("Stopping at the next iteration or case boundary…")
+            self.studies.set_progress("Stopping after the current mesh operation or solver iteration…")
 
     @C.Slot()
     def finished(self):
@@ -443,8 +461,14 @@ class Studio(W.QMainWindow, Files):
         self.busy(False)
         worker.deleteLater()
         if worker.error:
-            self.studies.set_progress("Study failed. Previous results, if any, are unchanged.")
-            W.QMessageBox.warning(self, "Study failed", str(worker.error))
+            title = "Mesh check failed" if worker.preview else "Study failed"
+            self.studies.set_progress(title + ". Previous results, if any, are unchanged.")
+            W.QMessageBox.warning(self, title, str(worker.error))
+        elif worker.preview:
+            if worker.stop.is_set():
+                self.studies.set_progress("Mesh check stopped.")
+            else:
+                self.guard(lambda: self.show_mesh(worker.result, worker.settings))
         elif worker.result.project is not None:
             self.solved_settings = self.running_settings
             self.dirty()
@@ -457,6 +481,44 @@ class Studio(W.QMainWindow, Files):
         if not result or not result.project:
             raise ValueError("Run a study first.")
         return result.project
+
+    def clear_mesh(self):
+        if self.mesh_panel.report is None:
+            return
+        index = self.field.findText("Mesh")
+        if index >= 0:
+            if self.field.currentIndex() == index:
+                self.field.setCurrentIndex(0)
+            self.field.removeItem(index)
+        self.mesh_panel.report = None
+        self.studies.tabs.removeTab(self.studies.tabs.indexOf(self.mesh_panel))
+
+    def show_mesh(self, report, settings):
+        label = studies.MODES[settings.mode]
+        if settings.parameter:
+            label += f"\nFirst case    {studies.PARAMETERS[settings.parameter]} = {settings.values[0]:g}"
+        self.mesh_panel.display(report, label)
+        if self.studies.tabs.indexOf(self.mesh_panel) == -1:
+            self.studies.tabs.addTab(self.mesh_panel, "Mesh")
+        self.studies.tabs.setCurrentWidget(self.mesh_panel)
+        self.studies.set_progress(f"Mesh check complete. {len(report.warnings)} warnings. No new solve.")
+        self.diagnostic_view("Mesh")
+
+    def diagnostic_view(self, name):
+        with C.QSignalBlocker(self.field), C.QSignalBlocker(self.axis):
+            if self.field.findText(name) < 0:
+                self.field.addItem(name)
+            self.field.setCurrentText(name)
+            self.axis.setCurrentIndex(0)
+        self.refresh(fit=True)
+
+    def show_contacts(self):
+        project = self.solved_project()
+        case = next(row for row in reversed(self.studies.result.cases) if "peak_c" in row)
+        dialog = ContactDialog(self, project, case)
+        if dialog.exec() and dialog.pair:
+            self.interface_row = dialog.pair
+            self.diagnostic_view("Contact")
 
     def report(self):
         self.solved_project()
@@ -471,6 +533,8 @@ class Studio(W.QMainWindow, Files):
         dialog.exec()
 
     def output(self, result):
+        self.clear_mesh()
+        self.interface_row = None
         self.studies.show_result(result)
         with C.QSignalBlocker(self.field), C.QSignalBlocker(self.axis), C.QSignalBlocker(self.lines):
             self.field.clear()
@@ -485,17 +549,32 @@ class Studio(W.QMainWindow, Files):
         self.refresh(fit=True)
 
     def refresh(self, fit=False):
-        design = self.field.currentIndex() == 0
-        self.axis.setEnabled(not design)
-        self.cut.setEnabled(not design and self.axis.currentIndex() > 0)
-        self.lines.setEnabled(not design and self.field.count() > 2)
+        quantity = self.field.currentText()
+        design = quantity == "Design"
+        diagnostic = quantity in ("Mesh", "Contact")
+        self.edges.setEnabled(not diagnostic)
+        self.axis.setEnabled(not design and quantity != "Contact")
+        self.cut.setEnabled(self.axis.isEnabled() and self.axis.currentIndex() > 0)
+        self.lines.setEnabled(not design and not diagnostic and self.field.findText("Air speed") >= 0)
+        section = self.axis.currentText()[-1] if self.axis.currentIndex() else None
+        if quantity == "Mesh":
+            mesh = self.mesh_panel.report.mesh
+            self.viewport.preview(mesh, section=section, fraction=self.cut.value()/100, fit=fit)
+            self.statusBar().showMessage(f"Mesh preview    •    {mesh.n_cells:,} cells    •    Click a cell for its dimensions")
+            return
+        if quantity == "Contact":
+            row = self.interface_row
+            self.viewport.interface(self.solved_project().mesh, row, fit=fit)
+            a, b = (row.a, row.b) if row.heat_w >= 0 else (row.b, row.a)
+            self.statusBar().showMessage(f"{a} → {b}    •    {abs(row.heat_w):.5g} W    •    "
+                                         f"Amber contact area   {row.area_mm2:.5g} mm²")
+            return
         if design:
             self.viewport.design(self.model, self.project, hidden=self.hidden, fit=fit, edges=self.edges.isChecked())
             self.viewport.select(self.chosen())
             self.statusBar().showMessage(f"{len(self.names())} parts    •    Click to select    •    Drag to orbit    •    F to fit")
         else:
             project = self.solved_project()
-            section = self.axis.currentText()[-1] if self.axis.currentIndex() else None
             self.viewport.results(project, self.field.currentText(), section=section, fraction=self.cut.value()/100,
                                   edges=self.edges.isChecked(), lines=self.lines.isChecked(), fit=fit)
             last = next(row for row in reversed(self.studies.result.cases) if "peak_c" in row)

@@ -42,6 +42,25 @@ one layer of cells. CFD adds speed, pressure and streamline views.
   selected child. **Simulation → Remove cooling** removes the whole attachment.
   **Export design** exports the attached hardware alone. Project JSON includes
   the combined geometry. Save a `.tstudio` workspace to keep the editable links.
+  Select **auto** for the outward face of a KiCad part or the top of a block.
+  Choose any of the six axial faces to override it. Drag the base, hold Shift
+  for a finer step or enter U and V offsets in mm. The preview shows geometric
+  contact. Pads are clipped to the shared rectangle. Apply checks clearances
+  against the base and individual fins. A side mount on a thin part may need
+  a smaller heat sink to clear the board.
+* **Check mesh** (F4) previews the first study case, including local refinements
+  and CFD air space. You can inspect the grid before assigning power. Click
+  cells for dimensions, choose a section and inspect the Mesh tab for missing
+  parts, volume error and mapped power. Use **Full report** or **Mesh CSV**
+  to review individual parts. A clean report does not establish convergence.
+* After solving, **Inspect → Thermal contacts** shows the last solved case.
+  Filter or sort the table, export the visible rows, or select a pair and
+  choose **Show interface in 3D** to see the shared mesh faces in amber.
+  Positive watts flow from part A to part B. ΔT includes both half cells.
+  Contact ΔT measures only explicit interface resistance. These values cover
+  direct solid conduction and exclude air, radiation and compact network paths.
+  The table sums all shared patches on the voxel grid. Compare it with the
+  rectangular placement preview when other layers or cut-outs are present.
 * **Analysis** supports steady or transient thermal and CFD studies, fixed
   convection, cold bottom, forced air, fans, enclosures, vents, local mesh
   controls and steady DC loss in a conductor. Vary mesh size, part power, air

@@ -147,7 +147,7 @@ class StudyResult:
             writer.writerows(zip(r.times, *traces.values(), strict=True))
 
 
-def _setup(base, s, value):
+def _setup(base, s, value, *, preview=False):
     # with_air shifts copied objects, cabinet controls and refinement boxes together.
     pad = s.air_mm * MM if s.cfd else 0
     p = base.with_air(pad, pad, pad)
@@ -169,7 +169,7 @@ def _setup(base, s, value):
         if s.amps:
             p.add_current(Current("study_dc", (obj.name,), s.amps, (obj.name, "-" + s.current_axis),
                                   (obj.name, "+" + s.current_axis)))
-    if not any(o.power for o in p.objects) and not p.currents and not p.held and s.mode != "bottom":
+    if not preview and not any(o.power for o in p.objects) and not p.currents and not p.held and s.mode != "bottom":
         if s.parameter not in ("power_w", "amps"):
             raise ValueError("Assign power to a part, or specify a DC current.")
     if p.currents and (s.cfd or s.duration):
@@ -211,6 +211,16 @@ def _setup(base, s, value):
         if any((a - b) / cell > 400_000 for a, b in zip(high, low)):
             raise ValueError("Local mesh is too fine. Increase the local cell size.")
     return p, options
+
+
+def preview_project(base, settings):
+    """Prepare the exact domain of the first requested case, even before assigning power."""
+    settings.validate()
+    key = settings.parameter
+    value = settings.values[0] if key else None
+    case = replace(settings, **{key: value}) if key and key != "power_w" else settings
+    case.validate()
+    return _setup(base, case, value, preview=True)[0]
 
 
 def _vents(p, s, pad):

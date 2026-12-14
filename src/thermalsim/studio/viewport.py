@@ -71,6 +71,48 @@ def field_mesh(project, quantity, plane=None, fraction=0.5):
     return surface, unit
 
 
+def grid_surface(mesh, plane=None, fraction=0.5):
+    """Keep cell identifiers on the rendered surface for exact picking."""
+    edges = [a * 1000 for a in (mesh.x_edges, mesh.y_edges, mesh.z_edges)]
+    grid = pv.RectilinearGrid(*edges)
+    ids = mesh.object_id
+    keep = ids >= 0
+    if plane:
+        axis = "XYZ".index(plane)
+        index = min(int(ids.shape[axis] * fraction), ids.shape[axis] - 1)
+        keep = np.zeros(ids.shape, dtype=bool)
+        np.moveaxis(keep, axis, 0)[index] = True
+    if not keep.any():
+        keep = np.ones(ids.shape, dtype=bool)
+    grid.cell_data["part"] = ids.ravel(order="F")
+    grid.cell_data["cell"] = np.arange(ids.size)
+    return grid.extract_cells(keep.ravel(order="F")).extract_surface(algorithm="dataset_surface")
+
+
+def contact_surface(mesh, first, second):
+    """Return the actual shared cell faces, including disconnected patches and stair steps."""
+    ids = mesh.object_id
+    edges = [a * 1000 for a in (mesh.x_edges, mesh.y_edges, mesh.z_edges)]
+    faces = []
+    for axis in range(3):
+        left = np.moveaxis(ids, axis, 0)[:-1]
+        right = np.moveaxis(ids, axis, 0)[1:]
+        i, j, k = np.nonzero(((left == first) & (right == second)) | ((left == second) & (right == first)))
+        if not i.size:
+            continue
+        u, v = [d for d in range(3) if d != axis]
+        quads = np.empty((len(i), 4, 3))
+        quads[:, :, axis] = edges[axis][i + 1, None]
+        quads[:, :, u] = edges[u][j[:, None] + [0, 1, 1, 0]]
+        quads[:, :, v] = edges[v][k[:, None] + [0, 0, 1, 1]]
+        faces.append(quads)
+    if not faces:
+        raise ValueError("The selected parts share no cell faces.")
+    points = np.concatenate(faces).reshape(-1, 3)
+    cells = np.arange(len(points)).reshape(-1, 4)
+    return pv.PolyData(points, np.column_stack((np.full(len(cells), 4), cells)).ravel())
+
+
 def flow_lines(project):
     mesh = project.mesh
     edges = [a * 1000 for a in (mesh.x_edges, mesh.y_edges, mesh.z_edges)]
@@ -117,6 +159,7 @@ class Viewport(W.QFrame):
         self.actors = {}
         self.project = None
         self.field = None
+        self.grid = None
         self.widget.Initialize()
         self.camera = self.renderer.GetActiveCamera()
         self.camera.ParallelProjectionOn()
@@ -142,6 +185,14 @@ class Viewport(W.QFrame):
         name = next((n for n, pair in self.actors.items() if pair[0] == actor), "")
         point = ", ".join(f"{v:.3f}" for v in picker.GetPickPosition())
         text = f"Surface   ({point}) mm"
+        if self.grid is not None and actor == self.grid_actor and picker.GetCellId() >= 0:
+            mesh, data = self.grid
+            cell = picker.GetCellId()
+            index = int(data["part"][cell])
+            name = mesh.sources[index].name if index >= 0 else "Air"
+            indices = np.unravel_index(int(data["cell"][cell]), mesh.shape, order="F")
+            dims = [1000 * (e[i + 1] - e[i]) for e, i in zip((mesh.x_edges, mesh.y_edges, mesh.z_edges), indices)]
+            text += "    Cell    " + " × ".join(f"{d:.4g}" for d in dims) + " mm"
         if self.field is not None and picker.GetCellId() >= 0 and actor == self.field_actor:
             data, unit = self.field
             cell = picker.GetCellId()
@@ -164,7 +215,7 @@ class Viewport(W.QFrame):
     def clear(self):
         self.renderer.RemoveAllViewProps()
         self.actors.clear()
-        self.field = self.project = None
+        self.field = self.project = self.grid = None
 
     def add(self, data, colour, *, edges=False):
         mapper = vtk.vtkDataSetMapper()
@@ -240,6 +291,46 @@ class Viewport(W.QFrame):
         self.renderer.AddViewProp(bar)
         if stream is not None:
             self.add(stream, "#70e4ff").PickableOff()
+        if fit:
+            self.view("Fit")
+        else:
+            self.renderer.ResetCameraClippingRange()
+            self.window.Render()
+
+    def preview(self, mesh, *, section=None, fraction=0.5, fit=True):
+        surface = grid_surface(mesh, section, fraction)
+        colours = [pv.Color(COLOURS.get(s.material, "#92adbf")).int_rgb for s in mesh.sources]
+        colours.append((46, 71, 90))
+        surface.cell_data["rgb"] = np.asarray(colours, dtype=np.uint8)[surface["part"]]
+        self.clear()
+        self.grid = mesh, surface
+        self.grid_actor = actor = self.add(surface, "white", edges=True)
+        mapper = actor.GetMapper()
+        mapper.SetScalarModeToUseCellFieldData()
+        mapper.SelectColorArray("rgb")
+        mapper.SetColorModeToDirectScalars()
+        mapper.ScalarVisibilityOn()
+        if fit:
+            self.view("Fit")
+        else:
+            self.renderer.ResetCameraClippingRange()
+            self.window.Render()
+
+    def interface(self, mesh, row, fit=True):
+        indices = {s.name: i for i, s in enumerate(mesh.sources)}
+        a, b = indices[row.a], indices[row.b]
+        surface = contact_surface(mesh, a, b)
+        self.clear()
+        grid = pv.RectilinearGrid(*(a * 1000 for a in (mesh.x_edges, mesh.y_edges, mesh.z_edges)))
+        for index, colour in ((a, "#82bbe8"), (b, "#65dabb")):
+            keep = (mesh.object_id == index).ravel(order="F")
+            solid = grid.extract_cells(keep).extract_surface(algorithm="dataset_surface")
+            actor = self.add(solid, colour)
+            actor.GetProperty().SetOpacity(0.23)
+            self.actors[mesh.sources[index].name] = actor, colour
+        patch = self.add(surface, "#ffb646", edges=True)
+        patch.GetProperty().LightingOff()
+        patch.PickableOff()
         if fit:
             self.view("Fit")
         else:

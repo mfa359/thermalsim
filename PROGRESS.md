@@ -18,6 +18,8 @@ Focus: **chip packaging and small boards.** Each milestone is a git commit.
 - [x] Local PCB copper maps, 11 study modes, sweeps, monitors and trace export
 - [x] Thermal storage balance, transient CFD completion, contact and vent corrections
 - [x] Studio recovery of unsaved work and editable heat sinks and pads on thermal objects
+- [x] Mounts on six faces, offset and contact preview, clearance between fins
+- [x] Pre-solve mesh inspection and post-solve thermal contacts in 3D and CSV
 - [ ] Validation against a measured or Icepak-simulated package
 - [ ] Code review of the solver, mesher and package templates
 
@@ -28,9 +30,12 @@ Focus: **chip packaging and small boards.** Each milestone is a git commit.
 Use tools/quota.py for local source ZIPs and keep both desktops and the Python API.
 The owner wants modular CAD and electronics cooling developed together.
 
-**Cross-PC handoff.** The Studio recovery and linked cooling changes are
-included in this revision. The 19 recovery and cooling tests passed again
-before handoff. The source matched the local linked-cooling checkpoint.
+**Cross-PC handoff.** Revision e891138 includes recovery and linked cooling.
+The next milestone adds offset mounts and thermal diagnostics. It passed
+272 tests with desktop access plus three new integration checks in
+tests/test_inspection.py. Studio verification passed after adjusting the
+contact table. Screenshots were inspected, including a 50% overlap on
+J1 and the demo's 196 mm² chip-to-pad interface. No user projects are bundled.
 On a new PC follow “Setting up on another PC” below. In a clean existing
 clone on master, use `git pull --ff-only origin master` and rerun setup.ps1
 to install Qt. Private workspaces, recovery copies, scheduled tasks and
@@ -44,11 +49,10 @@ Launching without a file argument offers recovery as modified Untitled.
 Recovery writes currently run on the UI thread. Profile large CFD workspaces
 before deciding whether to move compression off that thread.
 
-For the next CAD and thermal milestone, extend the centred mounting rule to
-selectable faces and offsets with explicit contact-area checks. Keep the
-current centred defaults when loading existing mounts. Partial contact and
-clearance between individual fins need validation. Package measurements or
-an Icepak reference are still needed for physical validation.
+Next work could include face picking directly from the 3D view, checking
+the placement preview against actual meshed contact where package layers
+overlap, and allowing selectable fin orientation. Add measured or Icepak
+reference data when available for physical validation.
 
 Studio launches via **Start ThermalSim Studio.bat**. Qt Essentials is installed
 in this PC's existing virtual environment. A fresh machine needs setup.ps1.
@@ -89,14 +93,21 @@ Code map and next engineering work
   drawing.py exports reference views. Next extend geometric constraints, selectable
   faces and drawing dimension annotations. Mates currently use bounding faces.
 * studio/ contains Qt UI, document I/O, recovery, viewport and controller.
-  studies.py and study_panel.py handle solves. Studio opens classic models
-  as thermal inputs. Version 1 workspaces still load. Only workspaces with
-  mounts need Studio format 2 so older releases cannot silently omit a sink.
+  studies.py and study_panel.py handle solves. Studio reads versions 1–3.
+  Plain models still save as v1 and automatic centred mounts as v2.
+  Explicit faces or offsets require v3. studio/mount_dialog.py edits placement.
 * cooling.py rebuilds hardware in mm and a combined Project in metres from
-  an unchanged source and Mount records. KiCad bodies mount outwards, package
-  blocks on +Z. Collision checks reserve the full fin envelope. Cabinet growth
-  leaves 1 mm of air around hardware unless a fan or opening fixes the domain.
+  an unchanged source and Mount records. Auto places KiCad hardware outwards,
+  package hardware on +Z. Manual faces use positive world axes in XYZ order
+  excluding the normal. Base and fin boxes are checked separately against
+  source bounding boxes. Cabinet growth leaves 1 mm of air around hardware
+  unless a fan or opening fixes the domain.
   Thermal JSON includes generated solids. Exact export includes hardware alone.
+* mesh_report.py inspects the first configured case without solving. Volume
+  error uses the triangle surface before priority overlaps. interfaces.py
+  integrates signed heat flow over actual shared cell faces of the last solved
+  field. studio/inspection.py presents both reports. Mesh volume error above
+  5% and aspect ratios over 100 are prompts for investigation only.
 * copper_map.py handles local material transfer. PCB outlines are rectangular,
   vias assume 25 µm plating and copper is homogenized on each thermal cell.
 * Keep exact CAD and calculations independent of Qt. Relevant GitHub examples

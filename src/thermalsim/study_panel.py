@@ -16,6 +16,8 @@ from thermalsim.studies import MODES, PARAMETERS, Settings
 
 class StudyPanel(QWidget):
     runRequested = Signal()
+    meshRequested = Signal()
+    contactsRequested = Signal()
     stopRequested = Signal()
     changed = Signal()
 
@@ -76,9 +78,13 @@ class StudyPanel(QWidget):
         self.start = QPushButton("Run study")
         self.start.setObjectName("runStudy")
         self.start.clicked.connect(self.runRequested.emit)
+        self.preview = QPushButton("Check mesh")
+        self.preview.setToolTip("Preview the first case with its actual grid and local refinements.")
+        self.preview.clicked.connect(self.meshRequested.emit)
         self.stop = QPushButton("Stop")
         self.stop.clicked.connect(self.stopRequested.emit)
         self.stop.setToolTip("Stop between solver iterations. Retain completed sweep cases.")
+        actions.addWidget(self.preview)
         actions.addWidget(self.start, 1)
         actions.addWidget(self.stop)
         root.addLayout(actions)
@@ -129,6 +135,9 @@ class StudyPanel(QWidget):
         self.detail = QPlainTextEdit()
         self.detail.setReadOnly(True)
         layout.addWidget(self.detail, 2)
+        self.contacts = QPushButton("Inspect heat flow between parts…")
+        self.contacts.clicked.connect(self.contactsRequested.emit)
+        layout.addWidget(self.contacts)
         controls = QHBoxLayout()
         self.csv = QPushButton("Cases CSV")
         self.csv.clicked.connect(lambda: self._export(False))
@@ -241,6 +250,8 @@ class StudyPanel(QWidget):
 
     def set_busy(self, busy):
         self.start.setEnabled(not busy)
+        self.preview.setEnabled(not busy)
+        self.contacts.setEnabled(not busy and bool(self.result and self.result.project))
         self.scroll.setEnabled(not busy)
         self.stop.setEnabled(busy)
         if busy:
@@ -252,6 +263,7 @@ class StudyPanel(QWidget):
 
     def show_result(self, result):
         self.result = result
+        self.contacts.setEnabled(bool(result and result.project))
         self.table.setRowCount(0)
         self.detail.clear()
         cases = result.cases if result else []

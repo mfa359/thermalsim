@@ -81,10 +81,12 @@ def build(ui):
     attach = command("Attach cooling…", ui.attach)
     parts = group("Part", [command(k, lambda key=k: ui.add_part(key)) for k in ft_parts()] + [None, attach, cad])
     ops = group("Feature", [command(k, lambda key=k: ui.add_op(key)) for k in features.OPERATIONS])
+    mesh = command("Check mesh", ui.check_mesh, "F4")
     inspect = group("Inspect", [command("Mass and dimensions", ui.measure), command("Clearance of two parts", ui.distance),
-                                command("Check interferences", ui.collisions), command("Study report", ui.report)])
+                                command("Check interferences", ui.collisions), None, mesh,
+                                command("Thermal contacts…", ui.show_contacts), command("Study report", ui.report)])
     group("Simulation", [package, board, project, attach, command("Remove cooling", ui.detach),
-                         command("Run study", ui.run, "F5"),
+                         mesh, command("Run study", ui.run, "F5"),
                          command("CPU usage…", ui.resources)])
     view = group("View", [command(k, lambda key=k: ui.viewport.view(key)) for k in VIEWS] +
                  [command("Fit", lambda: ui.viewport.view("Fit"), "F"), None,
@@ -150,9 +152,12 @@ def build(ui):
     left.addLayout(row)
     ui.design_dock = dock("MODEL", C.Qt.DockWidgetArea.LeftDockWidgetArea, panel)
     ui.studies = StudyPanel()
+    ui.studies.meshRequested.connect(lambda: ui.guard(ui.check_mesh))
+    ui.studies.contactsRequested.connect(lambda: ui.guard(ui.show_contacts))
     ui.studies.runRequested.connect(lambda: ui.guard(ui.run))
     ui.studies.stopRequested.connect(ui.stop)
     ui.studies.changed.connect(ui.dirty)
+    ui.studies.changed.connect(ui.clear_mesh)
     ui.study_dock = dock("ANALYSIS", C.Qt.DockWidgetArea.RightDockWidgetArea, ui.studies)
     ui.resizeDocks([ui.design_dock, ui.study_dock], [255, 360], C.Qt.Orientation.Horizontal)
     middle = W.QWidget()

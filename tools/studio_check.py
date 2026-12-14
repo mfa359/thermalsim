@@ -54,7 +54,11 @@ def main():
                     dialog.button(W.QMessageBox.StandardButton.Yes).click()
                     return
                 for key, value in edits.items():
-                    dialog.inputs[key].setText(str(value))
+                    field = dialog.inputs[key]
+                    if isinstance(field, W.QComboBox):
+                        field.setCurrentText(str(value))
+                    else:
+                        field.setText(str(value))
                 if image:
                     assert dialog.grab().save(str(out / f"{image}.png"))
                 dialog.accept()
@@ -84,13 +88,44 @@ def main():
     assert not window.model.parts[0]["operations"][0].get("suppressed")
     window.viewport.view("Iso")
     window.studies.restore({"monitor": "Chip", "parameter": "power_w", "values": "1, 2, 3"})
+    window.studies.preview.click()
+    pump()
+    assert window.field.currentText() == "Mesh"
+    preview = window.mesh_panel.report
+    assert abs(preview.mapped_w - 1) < 1e-7 and window.studies.result is None
+    window.viewport.view("Top")
+    w, h = window.viewport.window.GetSize()
+    window.viewport.pick(w//2, h//2)
+    assert "Cell" in window.statusBar().currentMessage()
+    window.axis.setCurrentIndex(2)
+    window.cut.setValue(50)
+    window.viewport.view("Iso")
+    capture("mesh_preview")
+    window.studies.tabs.setCurrentIndex(0)
     window.studies.start.click()
     pump()
     assert len(window.studies.result.cases) == 3
     project = window.solved_project()
     print("thermal", window.statusBar().currentMessage())
     assert project.result.converged
+    assert project.mesh.shape == preview.mesh.shape
     capture("thermal")
+    def choose_contact():
+        dialog = app.activeModalWidget()
+        try:
+            dialog.search.setText("Thermal pad")
+            assert len(dialog.visible()) == 2
+            assert dialog.grab().save(str(out / "contacts.png"))
+            dialog.locate.click()
+        except Exception:
+            dialog.reject()
+            raise
+    QtCore.QTimer.singleShot(150, choose_contact)
+    window.studies.contacts.click()
+    pump()
+    assert window.field.currentText() == "Contact" and window.interface_row.area_mm2 > 0
+    capture("interface")
+    window.field.setCurrentText("Temperature")
     window.axis.setCurrentIndex(2)
     window.cut.setValue(45)
     window.edges.setChecked(True)
@@ -110,9 +145,10 @@ def main():
         window.board()
     window.select_part("J1")
     accept_dialog(window.edit, height=1.5, power=0.25)
-    accept_dialog(window.attach, "cooling_dialog", width=12, depth=10, pad=0.2)
+    accept_dialog(window.attach, "cooling_dialog", width=12, depth=10, pad=0.2, face="+z", offset_u=6)
     assert window.chosen() == ["J1 sink"] and "J1 pad" in window.viewport.actors
-    accept_dialog(window.edit, count=5)
+    assert window.mounts[0].offset_u == 6
+    accept_dialog(window.edit, count=5, offset_u=0)
     assert window.mounts[0].count == 5
     z = window.hardware.measure("J1 sink")["centre"][2]
     window.select_part("J1")
@@ -152,6 +188,7 @@ def main():
     accept_dialog(window.recovery.restore)
     assert window.path is None and window.isWindowModified()
     assert window.mounts[0].count == 5 and window.studies.result.cases[0] == row
+    assert window.mounts[0].face == "+z"
     linked = out / "linked.tstudio"
     window.write_document(linked)
     assert not abandoned.exists()
