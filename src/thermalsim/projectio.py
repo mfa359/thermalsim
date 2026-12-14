@@ -12,6 +12,7 @@ from pathlib import Path
 
 from thermalsim.airflow import FanCurve
 from thermalsim.coldplate import ColdPlate
+from thermalsim.copper_map import CopperMap
 from thermalsim.joule import Current
 from thermalsim.materials import Material
 from thermalsim.objects import PCB, Block, Component, CopperLayer, Fan, FinBank, Heatsink, Opening
@@ -33,6 +34,8 @@ def _object_to_dict(obj) -> dict:
         data["triangles"] = obj.triangles.tolist()
     else:
         data = dataclasses.asdict(obj)
+    if isinstance(obj, PCB) and obj.copper_map is None:
+        data.pop("copper_map")
     return {"type": type(obj).__name__, **data}
 
 
@@ -50,6 +53,8 @@ def _object_from_dict(data: dict):
     data = {key: _tuple(value) if isinstance(value, list) else value for key, value in data.items()}
     if kind == "PCB":
         data["copper"] = tuple(CopperLayer(**layer) for layer in data.get("copper", ()))
+        if data.get("copper_map") is not None:
+            data["copper_map"] = CopperMap(**{k: _tuple(v) for k, v in data["copper_map"].items()})
     if kind == "Heatsink" and data.get("fins"):
         data["fins"] = FinBank(**data["fins"])
     return _TYPES[kind](**data)

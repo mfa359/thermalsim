@@ -6,7 +6,49 @@ Python library.
 ## Start
 
 1. Once: right-click `setup.ps1` and choose **Run with PowerShell** (needs Python 3.12).
-2. Every time: double-click **Start ThermalSim.bat**.
+2. For the new Qt 6 desktop, double-click **Start ThermalSim Studio.bat**.
+   For the original guided desktop, use **Start ThermalSim.bat**.
+   Existing installations can rerun setup.ps1 to install the Qt dependency.
+
+## ThermalSim Studio
+
+Studio opens an editable PCB, chip, pad and finned heat sink. Click **Run study**
+to solve it. To compare powers, choose Chip as the monitored part, vary Part power
+and enter `1, 2, 3`. Compare keeps the case summaries and displays the last
+solved field. Click a surface to probe it. Use the bottom section selector for
+one layer of cells. CFD adds speed, pressure and streamline views.
+
+* **New** starts a blank assembly. Use **Add part** for primitives, a sketched
+  extrusion, revolve, sweep, loft, a finned heat sink or a linked copy.
+  In the sketch editor, draw or drag points, snap to a grid, use Ortho or Shift,
+  and enter coordinates or edge lengths. Edits commit to the profile coordinates.
+* **Feature** adds linked bounding-face mates, holes, pockets, sketch cuts,
+  bosses, fillets, chamfers, shells, transforms, arrays and Boolean operations.
+  Double-click parts and features to edit them. Ctrl+Z / Ctrl+Y undo and redo.
+  Hide and isolate affect the display only. Boolean tools are consumed.
+* **Inspect** shows mass, centroid, clearances, overlapping volumes and study
+  reports. Ctrl-select two parts for clearance. Overlapping active CAD solids
+  must be resolved before a thermal solve. Curved surfaces are voxelised.
+* **File** adds STEP/IGES/BREP solids or opens a separate thermal model from
+  a package, KiCad, IDF, classic project or surface mesh. Assign materials,
+  power and contact resistance by double-clicking an object. KiCad component
+  heights are editable. A CSV with columns `name,power_w` sets multiple powers.
+* **Analysis** supports steady or transient thermal and CFD studies, fixed
+  convection, cold bottom, forced air, fans, enclosures, vents, local mesh
+  controls and steady DC loss in a conductor. Vary mesh size, part power, air
+  speed, temperature, fan flow, convection or current. Check convergence,
+  power balance and CAD volume error. Sweep parameters apply independently.
+* **Save** writes an editable `.tstudio` workspace with embedded exact imports,
+  study settings, comparisons and the last solved field. Keep the original
+  `.tsim` for classic projects. Studio imports the thermal model from a solved
+  classic project. Export STEP, STL, BREP, an SVG reference drawing, a CSV
+  bill of materials, PNG, VTK, project JSON, cases or temperature histories.
+
+Studio is under development. Bounding-face placements and editable coordinates
+do not provide a general constraint solver. SVG sheets are independently fitted
+reference views. Native SolidWorks files, full manufacturing drawings, structural
+FEA, automatic mesh adaptivity and commercial multiphysics coupling remain open.
+The classic app still owns the 2D designer and dedicated JEDEC and Zth screens.
 
 ## Using the app
 
@@ -90,8 +132,11 @@ air as well.
 - **Not validated** against measurements, Icepak or published package data. The
   tests check the solver against hand-calculable cases and energy balance.
 - Solder balls, bumps and laminates are replaced by equivalent layers.
-- KiCad boards get one average copper coverage per layer, a rectangular outline,
-  vias counted only under parts, and 1 mm tall parts.
+- KiCad boards use a rectangular outline and start with 1 mm components.
+  Studio and `import_kicad(path, local_copper=True)` retain regional copper
+  coverage averaged onto thermal cells, with 25 µm assumed through-hole
+  plating. Blind and buried vias contribute pad copper only. Classic import
+  defaults to layer averages and via corrections under parts.
 - Material values are typical handbook figures, not Ansys Granta data.
 - theta-JC assumes a perfect cold surface.
 - Curved CAD surfaces become stair steps on the grid.

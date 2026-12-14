@@ -10,6 +10,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from thermalsim.airflow import FanCurve
+from thermalsim.copper_map import CopperMap
 
 
 def _positive_size(name: str, size: tuple[float, float, float]) -> None:
@@ -135,10 +136,12 @@ class PCB(Solid):
 
     material is the dielectric (default library name 'fr4'). copper layers are
     foils inside the board thickness; they are not meshed on their own.
+    An optional copper map supplies local fill instead of the layer averages.
     """
 
     copper: tuple[CopperLayer, ...] = ()
     priority: int = 20
+    copper_map: CopperMap | None = None
 
     def validate(self) -> None:
         super().validate()
@@ -147,6 +150,8 @@ class PCB(Solid):
         foil = sum(layer.thickness for layer in self.copper)
         if foil > self.size[2]:
             raise ValueError(f"{self.name}: copper foils are thicker than the board")
+        if self.copper_map is not None:
+            self.copper_map.validate(self.size, self.copper)
 
 
 @dataclass

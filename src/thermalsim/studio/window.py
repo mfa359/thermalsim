@@ -1,0 +1,430 @@
+"""ThermalSim Studio. Connect the CAD document, study runner and native viewport."""
+from __future__ import annotations
+
+import copy
+import threading
+import traceback
+
+from PySide6 import QtCore as C, QtWidgets as W
+
+from thermalsim import compute, studies
+from thermalsim.assembly import Assembly, History, demo
+from thermalsim.cad_thermal import to_project, volume_check
+from thermalsim.studio import forms, layout
+from thermalsim.studio.document import Document
+from thermalsim.studio.files import Files
+
+
+class SolveThread(C.QThread):
+    progress = C.Signal(str)
+
+    def __init__(self, model, source, settings):
+        super().__init__()
+        self.model, self.source, self.settings = model, source, settings
+        self.stop = threading.Event()
+        self.result = self.error = None
+
+    def run(self):
+        try:
+            project = self.source or to_project(self.model)
+            self.result = studies.run(project, self.settings, progress=self.progress.emit, stop=self.stop.is_set)
+            if self.result.project and not self.source:
+                errors = volume_check(self.model, self.result.project)
+                last = next(row for row in reversed(self.result.cases) if "peak_c" in row)
+                for name, error in errors.items():
+                    last[f"Volume error {name} (%)"] = float(error)
+        except Exception as error:
+            traceback.print_exc()
+            self.error = error
+
+
+class Studio(W.QMainWindow, Files):
+    def __init__(self):
+        super().__init__()
+        self.worker = None
+        self.path = None
+        self.source = None
+        self.hidden = set()
+        self.history = History()
+        self.source_undo, self.source_redo = [], []
+        self.solved_settings = {}
+        layout.build(self)
+        compute.set_resources(75)
+        self.load_document(Document(Assembly(demo()), settings={"monitor": "Chip"}))
+
+    @property
+    def model(self):
+        return self.history.model
+
+    def guard(self, action):
+        try:
+            return action()
+        except Exception as error:
+            traceback.print_exc()
+            W.QMessageBox.warning(self, "ThermalSim Studio", str(error))
+            return None
+
+    def title(self):
+        self.setWindowTitle(f"{self.path.name if self.path else 'Untitled'}[*]    —    ThermalSim Studio")
+
+    def dirty(self):
+        self.setWindowModified(True)
+
+    def closeEvent(self, event):
+        if self.worker:
+            event.ignore()
+            self.statusBar().showMessage("Stop the running study before closing.")
+        elif self.guard(self.discard_ok):
+            self.viewport.widget.Finalize()
+            event.accept()
+        else:
+            event.ignore()
+
+    def load_document(self, doc, path=None):
+        self.history = History(doc.model)
+        self.source, self.path = doc.source, path
+        self.source_undo, self.source_redo = [], []
+        self.solved_settings = doc.solved_settings
+        self.hidden.clear()
+        self.studies.restore(doc.settings)
+        self.populate()
+        self.title()
+        self.output(doc.result)
+        if doc.result and self.solved_settings != self.studies.state():
+            self.studies.set_progress("Showing previous results. Run again to apply the edited setup.")
+        self.setWindowModified(False)
+        self.viewport.view("Iso")
+
+    def populate(self):
+        self.tree.clear()
+        self.properties.setText("Double-click a part to edit. Select two parts with Ctrl to measure clearance.")
+        if self.source:
+            self.studies.set_project(self.source)
+            for obj in self.source.objects:
+                self.tree.addTopLevelItem(W.QTreeWidgetItem([obj.name, f"{obj.power:.3g}"]))
+            self.design_dock.setWindowTitle("THERMAL MODEL")
+        else:
+            self.studies.set_objects(self.model.active)
+            for name, item in self.model.specs.items():
+                node = W.QTreeWidgetItem([name, f"{item['power']:.3g}"])
+                self.tree.addTopLevelItem(node)
+                node.setToolTip(0, item["base"]["kind"] + "  ·  " + item["material"])
+                if name in self.model.tools:
+                    node.setText(1, "Tool")
+                for op in item["operations"]:
+                    suffix = "  ·  off" if op.get("suppressed") else ""
+                    label = op["kind"] + (" → " + op["source"] if "source" in op else "") + suffix
+                    node.addChild(W.QTreeWidgetItem([label]))
+            self.design_dock.setWindowTitle("ASSEMBLY")
+        self.hidden.intersection_update(self.names())
+
+    def names(self):
+        return [o.name for o in self.source.objects] if self.source else list(self.model.active)
+
+    def selection_info(self):
+        node = self.tree.currentItem()
+        if node is None or not node.isSelected():
+            raise ValueError("Select a part or a feature in the model tree.")
+        if node.parent():
+            return node.parent().text(0), node.parent().indexOfChild(node)
+        return node.text(0), None
+
+    def chosen(self):
+        return list(dict.fromkeys((node.parent() or node).text(0) for node in self.tree.selectedItems()))
+
+    def selection(self):
+        names = self.chosen()
+        if self.worker:
+            return
+        self.viewport.select(names)
+        if not names:
+            return
+        if len(names) > 1:
+            self.properties.setText(f"{len(names)} parts selected")
+            return
+        name = names[0]
+        if self.source:
+            obj = next(o for o in self.source.objects if o.name == name)
+            size, material, power = [v * 1000 for v in obj.size], obj.material, obj.power
+            extra = "Detailed copper map" if getattr(obj, "copper_map", None) else ""
+        else:
+            spec, info = self.model.specs[name], self.model.measure(name)
+            size, material, power = info["size"], spec["material"], spec["power"]
+            extra = f"{info['volume']:.3f} mm³     {info['mass_g']:.4g} g"
+        dims = " × ".join(f"{v:.4g}" for v in size)
+        self.properties.setText(f"{name}\n{material}    ·    {power:g} W\n{dims} mm\n{extra}")
+
+    def pick(self, name, text):
+        if not self.worker:
+            for i in range(self.tree.topLevelItemCount()):
+                node = self.tree.topLevelItem(i)
+                if node.text(0) == name:
+                    self.tree.setCurrentItem(node)
+                    break
+        self.statusBar().showMessage(f"{name}     {text}")
+
+    def context(self, point):
+        if not self.chosen():
+            return
+        menu = W.QMenu(self)
+        for label, action in (("Edit…", self.edit), ("Monitor in study", self.monitor), ("Hide", self.hide_parts),
+                              ("Isolate", self.isolate), ("Suppress / resume", self.suppress), ("Delete", self.remove)):
+            menu.addAction(label).triggered.connect(lambda _, fn=action: self.guard(fn))
+        menu.exec(self.tree.viewport().mapToGlobal(point))
+
+    def monitor(self):
+        combo = self.studies.fields["monitor"]
+        index = combo.findData(self.selection_info()[0])
+        if index < 0:
+            raise ValueError("Select an active solid.")
+        combo.setCurrentIndex(index)
+        self.studies.tabs.setCurrentIndex(0)
+
+    def require_cad(self):
+        if self.source:
+            raise ValueError("This is a thermal model. Start a new assembly for exact CAD features.")
+
+    def change(self, parts):
+        self.history.apply(parts)
+        self.updated()
+
+    def change_source(self, project):
+        self.source_undo = self.source_undo[-24:] + [self.source]
+        self.source_redo.clear()
+        self.source = project
+        self.updated()
+
+    def updated(self):
+        self.solved_settings = {}
+        self.populate()
+        self.output(None)
+        self.dirty()
+
+    def step(self, redo):
+        if self.source:
+            src, dst = self.source_undo, self.source_redo
+            if redo:
+                src, dst = dst, src
+            if not src:
+                return
+            dst.append(self.source)
+            self.source = src.pop()
+        else:
+            if not (self.history.redo_stack if redo else self.history.undo_stack):
+                return
+            self.history.step(redo)
+        self.updated()
+
+    def add_part(self, kind):
+        self.require_cad()
+        item = forms.edit_feature(self, kind, list(self.model.specs), self.model.materials)
+        if item:
+            self.change([*self.model.parts, item])
+            self.tree.setCurrentItem(self.tree.topLevelItem(len(self.model.parts) - 1))
+
+    def add_op(self, kind):
+        self.require_cad()
+        name, _ = self.selection_info()
+        parts = copy.deepcopy(self.model.parts)
+        index = list(self.model.specs).index(name)
+        item = parts[index]
+        op = forms.edit_feature(self, kind, list(self.model.specs), self.model.materials, item)
+        if op:
+            item["operations"].append(op)
+            self.change(parts)
+            node = self.tree.topLevelItem(index)
+            node.setExpanded(True)
+            self.tree.setCurrentItem(node.child(node.childCount() - 1))
+
+    def edit(self):
+        name, index = self.selection_info()
+        if self.source:
+            i = next(i for i, o in enumerate(self.source.objects) if o.name == name)
+            obj = forms.edit_model_object(self, self.source, self.source.objects[i])
+            if obj:
+                project = copy.copy(self.source)
+                project.objects = list(project.objects)
+                project.objects[i] = obj
+                project.result = project.mesh = None
+                self.change_source(project)
+            return
+        parts = copy.deepcopy(self.model.parts)
+        i = list(self.model.specs).index(name)
+        item = parts[i]
+        kind = (item["base"] if index is None else item["operations"][index])["kind"]
+        updated = forms.edit_feature(self, kind, list(self.model.specs), self.model.materials, item, index)
+        if updated is None:
+            return
+        if index is None:
+            parts[i] = updated
+            for other in parts:
+                for op in [other["base"], *other["operations"]]:
+                    if op.get("source") == name:
+                        op["source"] = updated["name"]
+        else:
+            item["operations"][index] = updated
+        self.change(parts)
+        self.tree.setCurrentItem(self.tree.topLevelItem(i))
+
+    def suppress(self):
+        self.require_cad()
+        name, index = self.selection_info()
+        if index is None:
+            raise ValueError("Expand a part and select its operation.")
+        parts = copy.deepcopy(self.model.parts)
+        op = parts[list(self.model.specs).index(name)]["operations"][index]
+        op["suppressed"] = not op.get("suppressed")
+        self.change(parts)
+
+    def remove(self):
+        self.require_cad()
+        name, index = self.selection_info()
+        parts = copy.deepcopy(self.model.parts)
+        i = list(self.model.specs).index(name)
+        if index is None:
+            parts.pop(i)
+        else:
+            parts[i]["operations"].pop(index)
+        self.change(parts)
+
+    def hide_parts(self):
+        self.hidden.update(self.chosen())
+        self.design_view()
+
+    def isolate(self):
+        if not self.chosen():
+            raise ValueError("Select one or more parts to isolate.")
+        self.hidden = set(self.names()) - set(self.chosen())
+        self.design_view()
+
+    def show_all(self):
+        self.hidden.clear()
+        self.design_view()
+
+    def design_view(self):
+        if self.field.currentIndex():
+            self.field.setCurrentIndex(0)
+        else:
+            self.refresh()
+
+    def measure(self):
+        self.require_cad()
+        lines = []
+        for name in self.chosen() or self.names():
+            info = self.model.measure(name)
+            lines.append(f"{name}   ·   {info['mass_g']:.5g} g\n"
+                         f"Volume {info['volume']:.5g} mm³     Area {info['area']:.5g} mm²\n"
+                         f"Centroid {', '.join(f'{v:.5g}' for v in info['centre'])} mm")
+        W.QMessageBox.information(self, "Mass and dimensions", "\n\n".join(lines) or "No parts")
+
+    def distance(self):
+        self.require_cad()
+        names = self.chosen()
+        if len(names) != 2:
+            raise ValueError("Ctrl-select two parts in the model tree.")
+        gap, overlap = self.model.clearance(*names)
+        W.QMessageBox.information(self, "Clearance", f"Gap   {gap:.6g} mm\nOverlap   {overlap:.6g} mm³")
+
+    def collisions(self):
+        self.require_cad()
+        lines = [f"{a} / {b}    {v:.6g} mm³" for a, b, v in self.model.interferences()]
+        W.QMessageBox.information(self, "Interferences", "\n".join(lines) or "No overlapping volumes.")
+
+    def resources(self):
+        share, ok = W.QInputDialog.getInt(self, "Resources", "CPU share (%)", round(compute.threads()*100/compute.TOTAL),
+                                          1, 100)
+        if ok:
+            n, _ = compute.set_resources(share)
+            self.statusBar().showMessage(f"Up to {n} Numba threads")
+
+    def run(self):
+        if self.worker:
+            return
+        settings = self.studies.settings()
+        if not (self.source or self.model.active):
+            raise ValueError("Create parts or open a model before running.")
+        self.running_settings = self.studies.state()
+        self.worker = SolveThread(self.model, self.source, settings)
+        self.worker.progress.connect(self.studies.set_progress)
+        self.worker.finished.connect(self.finished)
+        self.busy(True)
+        self.worker.start()
+
+    def busy(self, state):
+        self.studies.set_busy(state)
+        for command in self.commands:
+            command.setEnabled(not state)
+        self.design_dock.setEnabled(not state)
+        self.centralWidget().setEnabled(not state)
+
+    def stop(self):
+        if self.worker:
+            self.worker.stop.set()
+            self.studies.set_progress("Stopping at the next iteration or case boundary…")
+
+    @C.Slot()
+    def finished(self):
+        worker, self.worker = self.worker, None
+        self.busy(False)
+        worker.deleteLater()
+        if worker.error:
+            self.studies.set_progress("Study failed. Previous results, if any, are unchanged.")
+            W.QMessageBox.warning(self, "Study failed", str(worker.error))
+        elif worker.result.project is not None:
+            self.solved_settings = self.running_settings
+            self.dirty()
+            self.guard(lambda: self.output(worker.result))
+        else:
+            self.studies.set_progress("Stopped. No new cases completed.")
+
+    def solved_project(self):
+        result = self.studies.result
+        if not result or not result.project:
+            raise ValueError("Run a study first.")
+        return result.project
+
+    def report(self):
+        self.solved_project()
+        dialog = W.QDialog(self)
+        dialog.setWindowTitle("Study report")
+        text = W.QPlainTextEdit()
+        text.setReadOnly(True)
+        text.setStyleSheet("font-family: Consolas")
+        text.setPlainText(self.studies.result.summary())
+        W.QVBoxLayout(dialog).addWidget(text)
+        dialog.resize(760, 510)
+        dialog.exec()
+
+    def output(self, result):
+        self.studies.show_result(result)
+        with C.QSignalBlocker(self.field), C.QSignalBlocker(self.axis), C.QSignalBlocker(self.lines):
+            self.field.clear()
+            self.field.addItem("Design")
+            self.axis.setCurrentIndex(0)
+            self.lines.setChecked(False)
+            if result and result.project:
+                self.field.addItem("Temperature")
+                if hasattr(result.project.result, "velocity"):
+                    self.field.addItems(["Air speed", "Pressure"])
+                self.field.setCurrentIndex(1)
+        self.refresh(fit=True)
+
+    def refresh(self, fit=False):
+        design = self.field.currentIndex() == 0
+        self.axis.setEnabled(not design)
+        self.cut.setEnabled(not design and self.axis.currentIndex() > 0)
+        self.lines.setEnabled(not design and self.field.count() > 2)
+        if design:
+            self.viewport.design(self.model, self.source, hidden=self.hidden, fit=fit, edges=self.edges.isChecked())
+            self.viewport.select(self.chosen())
+            self.statusBar().showMessage(f"{len(self.names())} parts    •    Click to select    •    Drag to orbit    •    F to fit")
+        else:
+            project = self.solved_project()
+            section = self.axis.currentText()[-1] if self.axis.currentIndex() else None
+            self.viewport.results(project, self.field.currentText(), section=section, fraction=self.cut.value()/100,
+                                  edges=self.edges.isChecked(), lines=self.lines.isChecked(), fit=fit)
+            last = next(row for row in reversed(self.studies.result.cases) if "peak_c" in row)
+            errors = {k: abs(v) for k, v in last.items() if k.startswith("Volume error ")}
+            error = f"    •    Max volume error {max(errors.values()):.2f}%" if errors else ""
+            self.statusBar().showMessage(f"{last['status']}    •    {last['hottest']}   {last['peak_c']:.2f} °C"
+                                         f"    •    {last['cells']:,} cells{error}    •    Click to probe")

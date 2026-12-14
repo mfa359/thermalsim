@@ -51,6 +51,7 @@ class MeshSolid(Solid):
 
     priority: int = 30
     triangles: np.ndarray | None = None
+    grid_planes: tuple = ()  # interior CAD planes by axis, relative to origin, metres
 
     def __post_init__(self) -> None:
         self.triangles = np.asarray(self.triangles, dtype=float).reshape(-1, 3, 3)

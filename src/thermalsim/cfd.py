@@ -554,7 +554,8 @@ def _simple(
 ) -> FlowResult:
     """SIMPLE iterations. progress(iteration, continuity, dT) is called each pass;
     stop() returning True ends early with converged False. With dt and t_end the
-    run is transient: max_iter is ignored and each time step takes up to `inner` passes."""
+    run is transient: max_iter is ignored and each time step takes up to `inner` passes.
+    A step that exhausts its passes before settling marks the whole run unconverged."""
     if turbulence not in ("laminar", "zero-equation", "k-epsilon"):
         raise ValueError("turbulence must be 'laminar', 'zero-equation' or 'k-epsilon'")
     if scheme not in ("hybrid", "second"):
@@ -637,6 +638,7 @@ def _simple(
     steps = int(round(t_end / dt)) if dt else 0
     step = 1
     taken = 0
+    all_steps_ok = True
     u_old = [u.copy() for u in flow.u] if dt else None
     theta_old = theta.copy() if dt else None
     times, means, peaks = [0.0], {s.name: [ambient] for s in mesh.sources}, {j.name: [ambient] for j in junctions}
@@ -715,7 +717,9 @@ def _simple(
         settled = state is None or (iteration > 50 and turbulent_change < 0.005)
         if dt:
             taken += 1
-            if (taken >= 3 and continuity < tol and delta < 0.01 and change < 0.01 * max(speed, 0.01)) or taken >= inner:
+            step_ok = taken >= 3 and continuity < tol and delta < 0.01 and change < 0.01 * max(speed, 0.01)
+            if step_ok or taken >= inner:
+                all_steps_ok = all_steps_ok and step_ok
                 times.append(step * dt)
                 for index, source in enumerate(mesh.sources):
                     mask = mesh.object_id == index
@@ -724,7 +728,7 @@ def _simple(
                 for name in peaks:
                     peaks[name].append(junction_values[name])
                 if step >= steps:
-                    converged = True
+                    converged = all_steps_ok
                     break
                 step, taken = step + 1, 0
                 u_old = [u.copy() for u in flow.u]
@@ -801,7 +805,10 @@ def _energy(flow, conductivity, junctions, cell_of_dof, rho, cp, air, nu_t, prev
         u = flow.u[a]
 
         resistance = width[:-1, None, None] / (2.0 * kk[:-1]) + width[1:, None, None] / (2.0 * kk[1:])
-        resistance = resistance + np.where(ids[:-1] != ids[1:], contact[:-1] + contact[1:], 0.0)
+        # Contact is an interface between two different solids. Air next to a
+        # surface already has its own conductive / near-wall thermal resistance.
+        interface = ~gas[:-1] & ~gas[1:] & (ids[:-1] != ids[1:])
+        resistance = resistance + np.where(interface, contact[:-1] + contact[1:], 0.0)
         conduction = area / resistance
         flux = np.where(gas[:-1] & gas[1:], rho * cp * u[1:-1] * area, 0.0)
         left, right = cells[:-1].ravel(), cells[1:].ravel()
@@ -842,7 +849,7 @@ def _energy(flow, conductivity, junctions, cell_of_dof, rho, cp, air, nu_t, prev
         for high, layer, face_index, sign in ((False, 0, 0, -1.0), (True, -1, -1, 1.0)):
             side = ("+" if high else "-") + "xyz"[a]
             which = cells[layer]
-            gas_here = gas[layer]
+            kind = flow.kind[a][face_index]
             half = width[layer] / 2.0
             held = side_temperature.get(side)
             if held is not None:
@@ -850,8 +857,8 @@ def _energy(flow, conductivity, junctions, cell_of_dof, rho, cp, air, nu_t, prev
                 boundary.append((which.ravel(), g.ravel(), np.full(which.size, held - ambient)))
             elif outside_h > 0 and flow.side_kind(a, high) == "wall":
                 g = area / (1.0 / outside_h + half / kk[layer])  # solid or air against the wall
-                boundary.append((which.ravel(), g.ravel(), np.zeros(which.size)))
-            kind = flow.kind[a][face_index]
+                wall_here = kind == _WALL  # vent faces exchange with the room separately below
+                boundary.append((which[wall_here], g[wall_here], np.zeros(int(wall_here.sum()))))
             through = (kind == _INLET) | (kind == _OPEN_LOW) | (kind == _OPEN_HIGH)
             opened = (kind == _OPEN_LOW) | (kind == _OPEN_HIGH)
             if opened.any():

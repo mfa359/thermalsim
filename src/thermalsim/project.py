@@ -135,6 +135,8 @@ class Project:
         store_fields: bool = False,
         verbose: bool = False,
         temperature_dependent: bool = True,
+        progress=None,
+        stop=None,
     ) -> SolveResult:
         """Solve steady or transient temperatures.
 
@@ -148,6 +150,10 @@ class Project:
 
         dirichlet_sides fixes domain-boundary faces, in Celsius, for example
         {'-z': 25.0}. mode='transient' needs dt and t_end in seconds.
+
+        progress(iteration, max_change_k, time_s) runs after a steady iteration
+        (time_s is None) or completed time step. A true stop() raises
+        concurrent.futures.CancelledError at an iteration boundary.
         """
         if mode not in ("steady", "transient"):
             raise ValueError("mode must be 'steady' or 'transient'")
@@ -164,6 +170,7 @@ class Project:
             dirichlet_sides=sides,
             refinements=self.refinements,
         )
+        self.result = None
         ambient = self.ambient_c + 273.15
         inlet = ambient if inlet_c is None else inlet_c + 273.15
         initial = None if initial_c is None else initial_c + 273.15
@@ -190,6 +197,8 @@ class Project:
             initial=initial,
             store_fields=store_fields,
             verbose=verbose,
+            progress=progress,
+            stop=stop,
             sinks=self._coolant_sinks(self.mesh) + self._held_sinks(self.mesh),
         )
         varying = temperature_dependent and any(

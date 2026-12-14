@@ -2,9 +2,10 @@
 
 The board becomes a PCB with one average copper coverage per layer, taken from
 the tracks, zones, pads and vias in the file. Each footprint becomes a block the
-size of its courtyard (or its pads). Not kept: where the copper is within a
-layer, cut-outs and non-rectangular outlines. Vias and plated holes under a part
-raise the through-board conductivity there; vias elsewhere are not counted.
+size of its courtyard (or its pads). By default only vias and plated holes
+under parts raise through-board conductivity. With local_copper=True the
+board keeps per-layer copper maps and through-barrels across its full area.
+The board body stays rectangular in both modes.
 KiCad files hold no part heights or powers.
 
 The file reader is from fem-pcb-sim, see thirdparty/fempcb.
@@ -17,6 +18,7 @@ from pathlib import Path
 
 import numpy as np
 
+from thermalsim.copper_map import CopperMap, barrel_map, encode_fraction
 from thermalsim.idf import IdfReport
 from thermalsim.materials import pcb_conductivity
 from thermalsim.objects import PCB, Block, Component, CopperLayer
@@ -33,11 +35,13 @@ def import_kicad(
     max_cell: float = 0.005,
     material: str = "mold_compound",
     part_height: float = 1e-3,
+    local_copper: bool = False,
 ) -> tuple[Project, IdfReport]:
     """Build a project with the board centred in a box `margin` metres larger all round.
 
     Every part gets `part_height`. Set powers afterwards, in the app or with
-    projectio.load_powers_csv using the reference names.
+    projectio.load_powers_csv using the reference names. Set local_copper to
+    integrate per-layer raster coverage over each thermal cell on every solve.
     """
     layout = read_kicad(str(board_file))
     report = IdfReport(notes=list(layout.warnings))
@@ -49,17 +53,20 @@ def import_kicad(
     board = raster_outline(layout, grid)
     if not board.any():
         raise ValueError(f"{board_file}: the board outline encloses no area")
-    copper = tuple(
-        CopperLayer(float(np.clip(raster_layer(layout, name, grid)[board].mean(), 0.0, 1.0)),
-                    layout.layer(name).thickness)
-        for name in layout.copper_layers
-    )
+    layers, maps = [], []
+    for name in layout.copper_layers:
+        fill = raster_layer(layout, name, grid)
+        layers.append(CopperLayer(float(np.clip(fill[board].mean(), 0.0, 1.0)), layout.layer(name).thickness))
+        if local_copper:
+            maps.append(encode_fraction(np.where(board, fill, 0.0)))
+    copper = tuple(layers)
+    detail = None
+    if local_copper:
+        detail = CopperMap(grid.pitch, board.shape, tuple(layout.copper_layers), tuple(maps),
+                           barrel_map(layout, grid, board, report.notes))
+        report.notes.append(f"Local copper maps use {grid.pitch * 1e3:.3g} mm pixels averaged per thermal cell")
     if layout.outline and (len(layout.outline) > 1 or board.mean() < 0.98):
         report.notes.append("The board is modelled as its bounding rectangle")
-    plating, copper_k = 25e-6, 385.0
-    holes = [(v.x, v.y, v.drill) for v in layout.vias] + [(p.x, p.y, p.drill) for p in layout.pads]
-    holes = [(x - left, y - bottom, np.pi * max(d - plating, plating) * plating) for x, y, d in holes if d > 0]
-
     # Part edges are rounded to this step, which keeps the mesh small on a busy board.
     step = max(width, depth) / 100
 
@@ -92,7 +99,8 @@ def import_kicad(
     above = part_height if any(p[5] == "top" for p in parts) else 0.0
     size = (width + 2 * margin, depth + 2 * margin, z_board + thickness + above + margin)
     project = Project(size, ambient_c=ambient_c, max_cell=max_cell, name=Path(board_file).stem)
-    project.add(PCB("board", (margin, margin, z_board), (width, depth, thickness), "fr4", copper=copper))
+    project.add(PCB("board", (margin, margin, z_board), (width, depth, thickness), "fr4",
+                    copper=copper, copper_map=detail))
 
     used = {"board"}
     for reference, x0, y0, dx, dy, side in parts:
@@ -106,6 +114,12 @@ def import_kicad(
                               material, board="board"))
         report.imported.append(name)
 
+    if local_copper:
+        return project, report  # barrel conductance is already included in the board itself
+
+    plating, copper_k = 25e-6, 385.0
+    holes = [(v.x, v.y, v.drill) for v in layout.vias] + [(p.x, p.y, p.drill) for p in layout.pads]
+    holes = [(x - left, y - bottom, np.pi * max(d - plating, plating) * plating) for x, y, d in holes if d > 0]
     fr4 = project.materials["fr4"]
     kx, ky, kz = pcb_conductivity(thickness, fr4.conductivity(), copper_k,
                                   tuple((layer.coverage, layer.thickness) for layer in copper))

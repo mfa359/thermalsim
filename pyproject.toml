@@ -18,8 +18,12 @@ dependencies = [
 [project.optional-dependencies]
 plot = ["matplotlib>=3.8", "pyvista>=0.44", "pillow>=10"]
 cad = ["cadquery>=2.4", "trimesh>=4", "networkx>=3", "lxml>=5"]
-all = ["thermalsim[plot,cad]"]
+desktop = ["thermalsim[plot,cad]", "PySide6-Essentials>=6.7,<7"]
+all = ["thermalsim[desktop]"]
 dev = ["thermalsim[all]", "pytest>=8"]
+
+[project.gui-scripts]
+thermalsim-studio = "thermalsim.studio:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

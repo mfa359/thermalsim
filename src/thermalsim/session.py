@@ -45,6 +45,13 @@ def save_session(path: str | Path, state: dict, project=None) -> None:
         if project.result is not None and project.mesh is not None:
             document["result"] = _result_to_dict(project.result)
             arrays["temperature"] = project.result.temperature
+            if project.result.times is not None and not isinstance(project.result, FlowResult):
+                trace = project.result
+                document["trace"] = dict(times=trace.times.tolist(),
+                    object_mean_history={k: v.tolist() for k, v in (trace.object_mean_history or {}).items()},
+                    junction_history={k: v.tolist() for k, v in (trace.junction_history or {}).items()})
+                if trace.air_history is not None:
+                    arrays["air_history"] = trace.air_history
             if isinstance(project.result, FlowResult):
                 flow = project.result
                 document["flow"] = {"history": flow.history, "max_speed": flow.max_speed,
@@ -97,6 +104,11 @@ def load_session(path: str | Path) -> tuple[dict, object | None]:
                 project.result = FlowResult(temperature=arrays["temperature"], velocity=arrays["velocity"],
                                             pressure_field=arrays["pressure_field"], **document["flow"], **data)
             else:
+                if "trace" in document:
+                    trace = document["trace"]
+                    data.update(times=np.array(trace["times"]), air_history=arrays.get("air_history"))
+                    for key in ("object_mean_history", "junction_history"):
+                        data[key] = {k: np.array(v) for k, v in trace[key].items()}
                 project.result = SolveResult(temperature=arrays["temperature"], **data)
             mesh = types.SimpleNamespace(**{name: arrays.get(name) for name in _ARRAYS[1:]})
             mesh.shape = mesh.object_id.shape

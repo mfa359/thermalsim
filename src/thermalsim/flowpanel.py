@@ -19,11 +19,10 @@ NATURAL, FORCED, SEALED = "Natural convection (open room)", "Forced air along +x
 VENTED, FANNED = "Box with two vents", "Box with fan and vent"
 _ADDED = ("cfd_vent_in", "cfd_vent_out", "cfd_fan")
 
-NOTE = ("CFD uses first-order differencing and no\n"
-        "wall functions, and is not validated against\n"
-        "measurements. Halve the air cell to check\n"
-        "the mesh, and compare with the Temperature\n"
-        "map.")
+NOTE = ("Wall functions apply only to k-epsilon. Check\n"
+        "the mesh by refining the air and package cells.\n"
+        "Compare with measurements before relying on\n"
+        "these estimates.")
 
 
 def auto_air(project) -> tuple[float, float]:
@@ -123,9 +122,11 @@ class AirflowPanel(ttk.LabelFrame):
         app = self.app
         box = None
         if self.source.get() == PACKAGE:
-            _cell, board, ambient = app._settings()
+            requested, board, ambient = app._settings()
             package = app.package
-            cell = max(min(package.width, package.depth) / 10, 0.5)
+            cell = requested if requested is not None else max(min(package.width, package.depth) / 10, 0.5)
+            if not np.isfinite(cell) or cell <= 0:
+                raise ValueError("Choose a positive package cell size.")
             base = jedec.board_model(package, board, ambient_c=ambient, cell=cell)
         else:
             if app.bodies:

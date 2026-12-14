@@ -7,6 +7,7 @@ air is one well-mixed temperature; flow through it carries enthalpy out.
 
 from __future__ import annotations
 
+from concurrent.futures import CancelledError
 from dataclasses import dataclass
 
 import numpy as np
@@ -68,7 +69,11 @@ def solve_model(
     store_fields: bool = False,
     verbose: bool = False,
     sinks: list | None = None,
+    progress=None,
+    stop=None,
 ) -> SolveResult:
+    if stop is not None and stop():
+        raise CancelledError()
     if air_mode not in ("ambient", "enclosure"):
         raise ValueError("air must be 'ambient' or 'enclosure'")
     fixed_h = _fixed_h(convection)
@@ -96,18 +101,22 @@ def solve_model(
     if dt is None:
         temperature = np.full(n, ambient)
         if coefficients_fixed:
-            solved, _delta = _one_iteration(
+            solved, delta = _one_iteration(
                 mesh, pairs, junctions, temperature, t_old=None, dt=None, zone=zone, flow=flow,
                 ambient=ambient, pressure=pressure, air_mode=air_mode, fixed_h=fixed_h,
                 radiation=radiation, t_inlet=t_inlet,
             )
+            if progress is not None:
+                progress(1, delta, None)
+            if stop is not None and stop():
+                raise CancelledError()
             return _pack(mesh, solved, junctions, zone, flow, ambient, 1, True, t_inlet)
         temperature[: mesh.n_dof] += 5.0
         temperature, iterations, converged = _nonlinear_solve(
             mesh, pairs, junctions, temperature, t_old=None, dt=None, zone=zone, flow=flow,
             ambient=ambient, pressure=pressure, air_mode=air_mode, fixed_h=fixed_h,
             radiation=radiation, t_inlet=t_inlet, max_iter=max_iter, tol=tol,
-            relaxation=relaxation, verbose=verbose,
+            relaxation=relaxation, verbose=verbose, progress=progress, stop=stop,
         )
         return _pack(mesh, temperature, junctions, zone, flow, ambient, iterations, converged, t_inlet)
 
@@ -134,6 +143,8 @@ def solve_model(
         delta = 0.0
         solved = temperature
         for _ in range(inner_max):
+            if stop is not None and stop():
+                raise CancelledError()
             iterations += 1
             solved, delta = _one_iteration(
                 mesh, pairs, junctions, guess, t_old=frozen, dt=dt, zone=zone, flow=flow,
@@ -155,6 +166,10 @@ def solve_model(
             fields.append(_field(mesh, temperature))
         if verbose:
             print(f"t={step * dt:.4g} s  inner={iterations}  dT={delta:.4g} K")
+        if progress is not None:
+            progress(total_iterations, delta, step * dt)
+        if stop is not None and stop():
+            raise CancelledError()
     result = _pack(
         mesh,
         temperature,
@@ -166,6 +181,10 @@ def solve_model(
         converged,
         t_inlet,
     )
+    # Report the residual of the final backward-Euler interval. Storage can be
+    # most of the input power during warm-up and varies cell by cell on PCBs.
+    capacity = _heat_capacity(mesh, n, zone, t_inlet)
+    result.balance_w -= float(capacity @ (temperature - frozen) / dt)
     result.times = np.array(times)
     names = means[0].keys()
     result.object_mean_history = {
@@ -257,7 +276,7 @@ def _interface_resistance(left_id, right_id, left_r, right_r) -> np.ndarray:
 
 def _nonlinear_solve(
     mesh, pairs, junctions, temperature, *, t_old, dt, zone, flow, ambient, pressure,
-    air_mode, fixed_h, radiation, t_inlet, max_iter, tol, relaxation, verbose,
+    air_mode, fixed_h, radiation, t_inlet, max_iter, tol, relaxation, verbose, progress=None, stop=None,
 ):
     guess = temperature
     solved = temperature
@@ -271,6 +290,10 @@ def _nonlinear_solve(
         )
         if verbose:
             print(f"iteration {iterations}: max |dT| = {delta:.4g} K")
+        if progress is not None:
+            progress(iterations, delta, None)
+        if stop is not None and stop():
+            raise CancelledError()
         if delta < tol:
             converged = True
             break
@@ -339,14 +362,20 @@ def _assemble(mesh, pairs, junctions, zone, flow, ambient, t_inlet, *, dt, t_old
     if dt is not None:
         if t_old is None:
             raise ValueError("Transient assembly needs the temperature at the start of the step")
-        capacity = np.zeros(n)
-        capacity[: mesh.n_dof] = (mesh.rho * mesh.cp * mesh.cell_volume)[solid] / dt
-        if zone is not None and mesh.fluid_volume > 0:
-            state = air_at(t_inlet)
-            capacity[zone] = state.rho * state.cp * mesh.fluid_volume / dt
+        capacity = _heat_capacity(mesh, n, zone, t_inlet) / dt
         matrix = matrix + diags(capacity)
         rhs = rhs + capacity * t_old
     return matrix, rhs
+
+
+def _heat_capacity(mesh, n, zone, t_inlet):
+    """J/K at every degree of freedom, including mixed air and massless junctions."""
+    capacity = np.zeros(n)
+    capacity[: mesh.n_dof] = (mesh.rho * mesh.cp * mesh.cell_volume)[mesh.dof >= 0]
+    if zone is not None and mesh.fluid_volume > 0:
+        state = air_at(t_inlet)
+        capacity[zone] = state.rho * state.cp * mesh.fluid_volume
+    return capacity
 
 
 class FaceArrays:

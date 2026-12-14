@@ -10,7 +10,7 @@ from thermalsim.correlations import G
 from thermalsim.flowpanel import add_vents
 from thermalsim.materials import default_library
 from thermalsim.mesh import build_mesh
-from thermalsim.objects import PCB, Block, Component, CopperLayer, Fan
+from thermalsim.objects import PCB, Block, Component, CopperLayer, Fan, Opening
 from thermalsim.session import load_session, save_session
 
 ROOM = 300.0
@@ -124,6 +124,46 @@ def test_flow_results_survive_save_and_export(tmp_path):
 def test_stop_ends_a_run_early():
     result = _box().solve_flow(stop=lambda: True)
     assert not result.converged and result.iterations == 0
+
+
+def test_contact_only_at_the_solid_solid_interface():
+    # Heat crosses 1.5 solid cells, the joint and one stagnant air cell.
+    # The top block contributes its contact resistance only once.
+    solids = [
+        Block("heater", (0, 0, 0), (0.01, 0.01, 0.001), "aluminum_6061", power=0.01, contact_resistance=0.002),
+        Block("lid", (0, 0, 0.001), (0.01, 0.01, 0.001), "aluminum_6061", contact_resistance=0.01),
+    ]
+    materials = default_library()
+    mesh = build_mesh((0.01, 0.01, 0.003), solids, materials, max_cell=0.001)
+    result = solve_flow(mesh, ambient=ROOM, sides={}, gravity=(0, 0, 0), turbulence="laminar",
+                        radiation=False, side_temperature={"+z": ROOM})
+    resistance = 0.0015 / materials["aluminum_6061"].conductivity()[2] + 0.012 + 0.001 / air_at(ROOM).k
+    assert result.converged and abs(result.balance_w) < 1e-9
+    assert result.objects["heater"].mean - ROOM == pytest.approx(100 * resistance)
+
+
+def test_wall_cooling_does_not_also_apply_to_an_open_vent():
+    # A fully vented wall should behave as an opening. With gravity off,
+    # linear conduction between the two ends gives a 5 K rise at the centre.
+    vent = Opening("vent", (0.008, 0, 0), (0.002, 0.01, 0.01))
+    mesh = build_mesh((0.01, 0.01, 0.01), [vent], default_library(), max_cell=0.002)
+    sides = {face: "symmetry" for face in ("-y", "+y", "-z", "+z")}
+    result = solve_flow(mesh, ambient=ROOM, sides=sides, openings=[vent], outside_h=10, gravity=(0, 0, 0),
+                        radiation=False, turbulence="laminar", side_temperature={"-x": ROOM + 10})
+    assert result.converged and abs(result.balance_w) < 1e-9
+    assert result.temperature[2, 2, 2] - ROOM == pytest.approx(5)
+
+
+def test_transient_inner_limit_is_not_convergence():
+    block = Block("heater", (0, 0, 0), (0.01, 0.01, 0.001), "aluminum_6061", power=0.5)
+    mesh = build_mesh((0.01, 0.01, 0.002), [block], default_library(), max_cell=0.005)
+    settings = dict(ambient=ROOM, sides={}, gravity=(0, 0, 0), radiation=False, turbulence="laminar",
+                    dt=1.0, t_end=2.0)
+    capped = solve_flow(mesh, inner=1, **settings)
+    settled = solve_flow(mesh, inner=3, **settings)
+    assert capped.times[-1] == settled.times[-1] == 2.0
+    assert not capped.converged
+    assert settled.converged
 
 
 def test_second_order_scheme_on_the_cavity():

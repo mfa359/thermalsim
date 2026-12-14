@@ -13,15 +13,50 @@ Focus: **chip packaging and small boards.** Each milestone is a git commit.
 - [x] Code review of the last GUI milestone (earlier code not reviewed)
 - [x] KiCad board import (reader from fem-pcb-sim, MIT)
 - [x] Airflow (CFD) solver, benchmarked, in the app with streamlines
-- [ ] 3D modeller inside the app
-- [ ] 3D navigation and airflow streamlines
+- [x] Qt 6 Studio alongside classic, linked solid features, profile editor, exchange and drawings
+- [x] Live VTK viewport, presets, fit, pick, isolate, sections and airflow streamlines
+- [x] Local PCB copper maps, 11 study modes, sweeps, monitors and trace export
+- [x] Thermal storage balance, transient CFD completion, contact and vent corrections
 - [ ] Validation against a measured or Icepak-simulated package
 - [ ] Code review of the solver, mesher and package templates
 
 ## Start here next session
 
-CFD now has second-order, k-epsilon with scalable wall functions, transient,
-vents and a fan in the app; KiCad vias count under parts. 115 tests pass.
+2026-12-14. Read AGENTS.md first. The owner wants modular CAD and electronics
+cooling developed together. Qt 6 alongside the existing app is the approved
+direction. No size constraint. Preserve both launchers and the Python API.
+Keep automatic local milestones and this handoff current. No remote push requested.
+
+Studio launches via **Start ThermalSim Studio.bat**. Qt Essentials is installed
+in this PC's existing virtual environment. A fresh machine needs setup.ps1.
+Run these in PowerShell from the repo root to check the milestone.
+
+```powershell
+$py = "$env:LOCALAPPDATA\thermalsim\venv\Scripts\python.exe"
+& $py -B -m pytest tests -q -rs -p no:cacheprovider -W ignore
+& $py -B -u tools\studio_check.py "$env:TEMP\thermalsim-studio-check"
+```
+
+206 tests passed with Windows GUI access. Inside a restricted sandbox, two Tk
+tests can skip due to Tcl initialisation. Studio check observed "errors: []"
+and "reload matches: True", with thermal and forced laminar CFD both converging.
+The default demo gives a 56.65 °C chip peak at 3 W, 25 °C ambient and a 2 mm
+maximum cell. This is a software regression reference, not measured data.
+
+Code map and next engineering work
+
+* features.py and assembly.py implement B-rep operations, dependencies and history.
+  sketcher.py edits profile vertices. cad_thermal.py preserves axial planes.
+  drawing.py exports reference views. Next extend geometric constraints, selectable
+  faces and drawing dimension annotations. Mates currently use bounding faces.
+* studio/ contains Qt UI, document I/O, viewport and controller. studies.py and
+  study_panel.py handle solves. Studio opens classic models as thermal inputs.
+  A future goal is editable cooling hardware attached directly to KiCad parts.
+* copper_map.py handles local material transfer. PCB outlines are rectangular,
+  vias assume 25 µm plating and copper is homogenized on each thermal cell.
+* Keep exact CAD and calculations independent of Qt. Relevant GitHub examples
+  informed the design without copied code, including Kitware/VTK's Qt widget,
+  CadQuery/CQ-editor's object tree and ansys/pyaedt-examples' component_3d study.
 
 Open:
 1. k-epsilon does not converge for natural convection on the default FCBGA
@@ -30,8 +65,9 @@ Open:
    cell, 191 without radiation), correlations 116 C. Not mesh-converged in
    plane; radiation uses one mean radiant temperature. Needs a measured or
    Icepak case.
-3. 3D modeller tab; 3D preset views, zoom to fit, click to select.
-4. `physics-verifier` review of `cfd.py`.
+3. Review remaining solver, mesher and package assumptions. The focused CFD
+   review corrected contact resistance at air, wall heat loss at vents and
+   false transient convergence. Full validation is still pending.
 
 ## Setting up on another PC
 
@@ -41,7 +77,7 @@ Open:
    `git config user.email 359493785+mfa359@users.noreply.github.com`
 3. `powershell -ExecutionPolicy Bypass -File .\setup.ps1`
 4. Check: `& "$env:LOCALAPPDATA\thermalsim\venv\Scripts\python.exe" -m pytest`
-5. When you stop, commit and `git push`; on the other PC, `git pull` first.
+5. Save locally. Push only on explicit request, then pull on the other PC.
 
 `checkpoints/` is not in the repository; the git history replaces it.
 
@@ -50,7 +86,7 @@ Open:
 User rule: extend the tool, do not change its structure or objective. Third-party
 code goes in `src/thermalsim/thirdparty/` with its licence.
 
-Possible next steps for KiCad boards: local copper maps in place of one average per layer, per-part heights.
+Studio supports local copper maps and per-part height edits.
 
 Checked 2026-12-13 and not copied: PACT and thermca (GPL-3.0); ARTSim and
 PCB-Thermal-Simulator-v2 (no licence file). lh-pcb-thermal-sim (Apache-2.0)
@@ -60,7 +96,7 @@ labels its trace formula IPC-2152, but the constants look like IPC-2221.
 
 - `python` is not on PATH. Use the venv above; `.\setup.ps1` rebuilds it.
 - Snapshot: `.\checkpoint.ps1 <name>`. Git is in `C:\Program Files\Git\cmd`.
-- All 115 tests passed at the last CFD milestone.
+- The last classic-only milestone had 115 passing tests.
 - Project skills (`.claude/skills/`): `verify-app`, `save-milestone`.
 - Project agents (`.claude/agents/`): `physics-verifier` (written here);
   `code-architect`, `code-reviewer`, `pr-test-analyzer` (unchanged from

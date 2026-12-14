@@ -241,6 +241,9 @@ def build_mesh(
         xs.extend((solid.origin[0], solid.origin[0] + solid.size[0]))
         ys.extend((solid.origin[1], solid.origin[1] + solid.size[1]))
         zs.extend((solid.origin[2], solid.origin[2] + solid.size[2]))
+        for axis, values in enumerate(getattr(solid, "grid_planes", ())):
+            (xs, ys, zs)[axis].extend(solid.origin[axis] + v for v in values
+                                      if 0 < v < solid.size[axis])
     x_edges, y_edges, z_edges = (
         _axis_edges(domain[a], planes, max_cell,
                     [(low[a], high[a], cell) for (low, high), cell in (refinements or [])])
@@ -296,14 +299,18 @@ def build_mesh(
     for index, solid in enumerate(solids):
         mask = object_id == index
         if not np.any(mask):
+            if solid.power > 0 and not _power_on_junction(solid):
+                raise ValueError(f"{solid.name} has power but no mesh cells. Check overlap and refine the grid.")
             continue
         material = materials[solid.material]
-        ckx, cky, ckz = pcb_k[index] if index in pcb_k else material.conductivity()
-        kx[mask] = ckx
-        ky[mask] = cky
-        kz[mask] = ckz
-        rho[mask] = material.rho
-        cp[mask] = material.cp
+        if isinstance(solid, PCB) and solid.copper_map is not None:
+            kx[mask], ky[mask], kz[mask], rho[mask], cp[mask] = solid.copper_map.properties(
+                solid, material, materials["copper"], x_edges, y_edges, mask
+            )
+        else:
+            kx[mask], ky[mask], kz[mask] = pcb_k[index] if index in pcb_k else material.conductivity()
+            rho[mask] = material.rho
+            cp[mask] = material.cp
         emissivity[mask] = material.emissivity
         contact_r[mask] = solid.contact_resistance
         volumetric = solid.power > 0 and not _power_on_junction(solid)

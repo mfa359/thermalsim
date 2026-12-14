@@ -13,3 +13,12 @@ build/
 .venv/
 checkpoints/
 *.vtk
+*.tstudio
+*.tsim
+*.partial
+*.step
+*.stp
+*.brep
+*.iges
+*.igs
+*.stl
