@@ -25,21 +25,53 @@ Focus: **chip packaging and small boards.** Each milestone is a git commit.
 
 ## Start here next session
 
-2026-12-15. Read AGENTS.md first. The one-shot Windows resume task ran at
-01:23 MYT and finished. No new task is needed to continue on a different PC.
-Use tools/quota.py for local source ZIPs and keep both desktops and the Python API.
-The owner wants modular CAD and electronics cooling developed together.
+**2026-12-15 handoff.** Read AGENTS.md first. GitHub master and the local
+working tree matched at `bafc8b5` before this documentation update. Access
+was interrupted during planning. There are no partial code changes to recover.
+That revision already includes six-face cooling placement, offsets, mesh
+inspection and thermal contact reporting. The previous Studio check covered
+50% overlap on J1 and a 196 mm² chip-to-pad interface in the demo.
 
-**Cross-PC handoff.** Revision e891138 includes recovery and linked cooling.
-The next milestone adds offset mounts and thermal diagnostics. It passed
-272 tests with desktop access plus three new integration checks in
-tests/test_inspection.py. Studio verification passed after adjusting the
-contact table. Screenshots were inspected, including a 50% overlap on
-J1 and the demo's 196 mm² chip-to-pad interface. No user projects are bundled.
-On a new PC follow “Setting up on another PC” below. In a clean existing
-clone on master, use `git pull --ff-only origin master` and rerun setup.ps1
-to install Qt. Private workspaces, recovery copies, scheduled tasks and
-local checkpoints stay on the original computer.
+On another PC follow “Setting up on another PC” below. For a clean existing
+clone on master run `git pull --ff-only origin master`, then rerun setup.ps1
+if the environment needs updating. The one-shot resume task finished.
+Local checkpoints, recovery files and private projects stay on the original PC.
+
+### Proposed next milestones
+
+Develop parametric CAD and electronics cooling together. Keep both desktops
+and the Python API. Use OpenCascade for exact geometry and VTK for display.
+Choose dependencies for capability and maintainability. Profile expensive
+operations before moving more work into compiled kernels.
+
+1. **Pick a mounting face in Studio.** Map a viewport pick on a rectangular
+   thermal object to its target and signed axial face. Preselect it in
+   `studio/mount_dialog.py`. Keep manual selection available. Test all six
+   faces, overlapping objects, cancellation and undo/redo. Reject ambiguous
+   picks instead of silently mounting on another surface.
+2. **Choose fin direction.** Add U or V to `cooling.Mount` and the dialog.
+   Preserve old workspace geometry by default. Rebuild the exact solid,
+   collision boxes and thermal regions from the same dimensions. Test an
+   asymmetric base on side and bottom faces, saved reload, STEP export and
+   clearance between fins. Compare both directions under identical forced flow.
+3. **Check actual contact before solving.** Compare the preview footprint
+   with shared solid cell faces in the first study mesh. Report missing or
+   partial contact separately at each pad interface. Test a clipped footprint,
+   an intervening package layer and a coarse grid. Compare with the solved
+   contacts report on the same grid and check the power balance.
+4. **Extend editable CAD.** Start with persistent sketch constraints for
+   horizontal, vertical and dimensional relations. Report conflicts and
+   preserve the last valid solid on failed rebuild. Test dependent cuts,
+   mates and patterns through edits and reload. Follow with drawing dimensions.
+5. **Validate cooling predictions.** Reproduce the FCBGA discrepancy under
+   “Open” below. Record mesh refinement, residuals, heat balance and boundary
+   conditions. Compare against a measured or Icepak reference when available.
+   Keep private input data outside Git. Review mesher, solver and package
+   assumptions independently.
+
+Run the commands below at each milestone, add GUI coverage to the appropriate
+check script and inspect the screenshots. Record numerical differences and
+remaining limitations here. Save a local commit and checkpoint ZIP.
 
 Completed the promised Studio recovery and linked cooling milestone after
 5b2b71f. Studio writes a separate .tstudio copy under Qt AppLocalDataLocation
@@ -48,11 +80,6 @@ includes the solved field. A per-window lock protects other running sessions.
 Launching without a file argument offers recovery as modified Untitled.
 Recovery writes currently run on the UI thread. Profile large CFD workspaces
 before deciding whether to move compression off that thread.
-
-Next work could include face picking directly from the 3D view, checking
-the placement preview against actual meshed contact where package layers
-overlap, and allowing selectable fin orientation. Add measured or Icepak
-reference data when available for physical validation.
 
 Studio launches via **Start ThermalSim Studio.bat**. Qt Essentials is installed
 in this PC's existing virtual environment. A fresh machine needs setup.ps1.
